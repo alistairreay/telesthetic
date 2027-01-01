@@ -3,6 +3,7 @@ namespace tele_core
 pub const BT_USB_BYPASS_RTT_US: u32 = 2500
 pub const BT_PAIR_CLIENT_DELAY_US: u64 = 600000
 pub const BT_PING_INTERVAL_US: u64 = 1000000
+pub const BT_PING_IDLE_INTERVAL_US: u64 = 10000000
 
 pub struct BtPeerState {
     pub id: tele_proto.PeerId
@@ -358,8 +359,9 @@ pub fn Coordinator.tick_bt(mut c: Coordinator, now: u64) {
                 c.host_ops.push(.BtRequestPair { id: pid, bt_addr: addr, timeout_sec: 30 })
             }
         }
+        let ping_interval = if c.owner == .Local { BT_PING_IDLE_INTERVAL_US } else { BT_PING_INTERVAL_US }
         if c.bt.peers[i].has_session_key && c.bt.peers[i].active_lane != tele_host.TELE_BT_LANE_NONE &&
-            now.saturating_sub(c.bt.peers[i].last_ping_us) >= BT_PING_INTERVAL_US {
+            (c.bt.peers[i].last_ping_us == 0 || now.saturating_sub(c.bt.peers[i].last_ping_us) >= ping_interval) {
             c.bt.peers[i].last_ping_us = now
             let ping = tele_proto.BtKvmFrame.new(0, .Ping {
                 tx_us_lo: (now & 0xffffffffu64).to_u32(),
@@ -443,12 +445,19 @@ pub fn simulate_bt_op(mut h: tele_host.SimHost, op: HostOp) -> bool fails { tele
     }
 }
 
-pub fn LiveDaemon.poll_bt(mut d: LiveDaemon, now: u64) needs { tele_host.HostFfi } {
-    let frames = [tele_host.TeleHostBtFrame {}; 64]
-    if (try d.host.bt_poll_frame(mut frames)) is .Ok(count) {
+pub fn LiveDaemon.poll_bt(mut d: LiveDaemon, now: u64) -> bool needs { tele_host.HostFfi } {
+    if d.coord.bt.peers.is_empty() { return false }
+    let any_rx = false
+    for _ in 0..4 {
+        let frames = [tele_host.TeleHostBtFrame {}; 16]
+        let .Ok(count) = try d.host.bt_poll_frame(mut frames) else { break }
         let n = count.to_u64()
+        if n == 0 { break }
+        any_rx = true
         for i in 0..n { d.coord.on_bt_frame(frames[i], now) }
+        if n < 16 { break }
     }
+    any_rx
 }
 
 pub fn LiveDaemon.stats_bt(mut d: LiveDaemon) needs { tele_host.HostFfi, tele_net.IrohFfi } {

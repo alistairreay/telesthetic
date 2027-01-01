@@ -167,4 +167,18 @@ test "BT Ping/Pong updates live bt_rtt_us and bt_jitter_us" {
         data: ipad_host.bt_tx[0].frame, len: 20, lane: tele_host.TELE_BT_LANE_L2CAP, timestamp_us: 2009000,
     }, 2009000)
     assert mac.bt.peers[0].bt_rtt_us == 9000
+
+    // Idle Local owner throttles follow-up BT pings to 10s, while RemoteControlling pings every 1s.
+    mac_host.bt_tx.clear()
+    mac.tick(5000000)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 0
+    mac.tick(12500000)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 1
+    mac_host.bt_tx.clear()
+    mac.owner = .RemoteControlling { peer_id: ipad.local_id }
+    mac.tick(13600000)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 1
 }

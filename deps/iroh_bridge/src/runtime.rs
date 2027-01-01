@@ -360,7 +360,7 @@ async fn watch_ble_recovery(state: Arc<State>) {
 async fn watch_ble(state: Arc<State>, ble: Arc<BleTransport>, central: Arc<Central>) {
     let mut central_events = central.events();
     let mut changes = ble.adapter_state_changes();
-    let mut tick = interval(Duration::from_secs(1));
+    let mut tick = interval(Duration::from_secs(5));
     let mut previous = HashSet::new();
     loop {
         let status = u8::from(matches!(
