@@ -7,6 +7,7 @@ host_arch() {
     Darwin/arm64) echo arm64 ;;
     Darwin/x86_64) echo x86_64 ;;
     Linux/x86_64) echo linux-x86_64 ;;
+    Linux/aarch64|Linux/arm64) echo linux-aarch64 ;;
     Linux/armv7*) echo linux-armv7-neon ;;
     *) echo "Unsupported host: $(uname -sm)" >&2; return 1 ;;
   esac
@@ -32,7 +33,7 @@ stage_bridge() {
 
 usage() {
   echo 'Usage: ./scripts/build.sh [--dev|--release] [--arch VALUE|--arch=VALUE] [--bundle|--no-bundle] [--unsigned]'
-  echo 'Architectures: arm64, x86_64, universal, linux-x86_64, linux-armv7-neon'
+  echo 'Architectures: arm64, x86_64, universal, linux-x86_64, linux-aarch64, linux-armv7-neon'
 }
 
 build_slice() {
@@ -41,6 +42,7 @@ build_slice() {
   case "$slice" in
     arm64) if [[ $host != arm64 ]]; then args+=(--target aarch64-apple-darwin); fi ;;
     x86_64) if [[ $host != x86_64 ]]; then args+=(--target x86_64-apple-darwin); fi ;;
+    linux-aarch64) args+=(--cpu generic) ;;
     linux-armv7-neon)
       if [[ -n ${BLOOD_ARMV7_BIN:-} ]]; then
         compiler=$BLOOD_ARMV7_BIN
@@ -106,7 +108,7 @@ main() {
   case "$host/$arch" in
     arm64/arm64|arm64/x86_64|arm64/universal|x86_64/arm64|x86_64/x86_64|x86_64/universal)
       if [[ $bundle == auto ]]; then bundle=yes; fi ;;
-    linux-x86_64/linux-x86_64|linux-*/linux-armv7-neon)
+    linux-x86_64/linux-x86_64|linux-aarch64/linux-aarch64|linux-*/linux-armv7-neon)
       if [[ $bundle == yes ]]; then echo '--bundle requires macOS' >&2; return 2; fi ;;
     *) echo "Unsupported architecture $arch on $host" >&2; return 2 ;;
   esac
@@ -128,6 +130,7 @@ main() {
   echo "$description"
   case "$arch" in
     linux-x86_64) [[ $description == *ELF*64-bit*x86-64* ]] ;;
+    linux-aarch64) [[ $description == *ELF*64-bit*aarch64* ]] ;;
     linux-armv7-neon) [[ $description == *ELF*32-bit*ARM* ]] ;;
     *)
       lipo -info "$staged"

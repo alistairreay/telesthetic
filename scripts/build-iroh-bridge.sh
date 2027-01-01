@@ -16,6 +16,10 @@ case "${1:-$host}" in
   linux-x86_64|linux-amd64|x86_64-unknown-linux-gnu)
     RUST_TARGET=x86_64-unknown-linux-gnu
     dir=linux-x86_64 ;;
+  linux-aarch64|linux-arm64|aarch64-unknown-linux-gnu)
+    RUST_TARGET=aarch64-unknown-linux-gnu
+    dir=linux-aarch64
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=generic" ;;
   linux-armv7-neon|armv7-unknown-linux-gnueabihf)
     RUST_TARGET=armv7-unknown-linux-gnueabihf
     dir=linux-armv7-neon

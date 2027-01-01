@@ -105,3 +105,31 @@ jobs:
           arm-linux-gnueabihf-readelf -A .build/stage/telesthetic-linux-armv7-neon | grep -q 'NEONv1'
           qemu-arm -cpu cortex-a9 -L / .build/stage/telesthetic-linux-armv7-neon --version
           qemu-arm -cpu cortex-a9 -L / .build/stage/telesthetic-linux-armv7-neon --help
+
+  linux-aarch64:
+    name: Linux (aarch64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld pkg-config libdbus-1-dev
+      - name: Install Rust toolchain (aarch64)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Install Blood v0.0.28 (linux-arm64)
+        run: ./scripts/install-toolchain.sh
+      - name: Build Iroh + BLE bridge (linux-aarch64)
+        run: ./scripts/build-iroh-bridge.sh linux-aarch64
+      - name: Run full Linux aarch64 test suite
+        run: CC=clang ./scripts/test.sh
+      - name: Build & smoke test Linux aarch64 release binary
+        run: |
+          ./scripts/build.sh --release --arch linux-aarch64 --no-bundle
+          .build/stage/telesthetic-linux-aarch64 --version
+          .build/stage/telesthetic-linux-aarch64 --help

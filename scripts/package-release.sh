@@ -50,8 +50,8 @@ for arch in arm64 x86_64; do
   fi
 done
 
-# 3. Linux targets (x86_64 & armv7-neon)
-for target in linux-x86_64 linux-armv7-neon; do
+# 3. Linux targets (x86_64, aarch64 & armv7-neon)
+for target in linux-x86_64 linux-aarch64 linux-armv7-neon; do
   bin=".build/telesthetic-${target}"
   [[ -x "$bin" ]] || bin=".build/stage/telesthetic-${target}"
   if [[ -x "$bin" ]]; then

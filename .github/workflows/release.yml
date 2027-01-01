@@ -137,9 +137,47 @@ jobs:
           path: |
             dist/*.tar.gz
 
+  build-linux-aarch64:
+    name: Build Linux (aarch64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld pkg-config libdbus-1-dev
+      - name: Install Rust toolchain (aarch64)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Install Blood v0.0.28 (linux-arm64)
+        run: ./scripts/install-toolchain.sh
+      - name: Build & test Linux aarch64
+        run: |
+          ./scripts/build-iroh-bridge.sh linux-aarch64
+          CC=clang ./scripts/test.sh
+          ./scripts/build.sh --release --arch linux-aarch64 --no-bundle
+          cp .build/stage/telesthetic-linux-aarch64 .build/telesthetic-linux-aarch64
+          .build/telesthetic-linux-aarch64 --version
+      - name: Package Linux aarch64 archive
+        run: ./scripts/package-release.sh "${{ steps.ver.outputs.tag }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-aarch64
+          path: |
+            dist/*.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-linux-aarch64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
