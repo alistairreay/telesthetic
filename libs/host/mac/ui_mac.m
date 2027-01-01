@@ -161,15 +161,20 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     tele_mac_ui_push_action(host, &a);
 }
 
+@interface TeleDisplayCanvasView (Focus)
+@property(nonatomic, copy) NSString *activeFocusKey;
++ (BOOL)isPeer:(NSDictionary *)peer focusedForKey:(NSString *)focusKey;
+@end
+
 @interface TelePeerRowView : TeleSheet
 @property TeleMacHost *host;
 @end
 @implementation TelePeerRowView {
     NSDictionary *peer;
     NSTextField *name, *pill;
-    NSButton *stream, *remove;
+    NSButton *focus, *stream, *remove;
     NSSwitch *automatic;
-    BOOL streaming, confirming;
+    BOOL streaming, confirming, focused, receiveOnly;
     NSUInteger generation;
 }
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -180,7 +185,8 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
         pill.alignment = NSTextAlignmentRight;
         pill.textColor = NSColor.secondaryLabelColor;
         automatic = toggle(self, 0, 25, @"Auto-Position", self, @selector(autoChanged));
-        label(self, NSMakeRect(40, 29, 110, 17), @"Auto-Position", 11).textColor = NSColor.secondaryLabelColor;
+        label(self, NSMakeRect(38, 29, 108, 17), @"Auto-Position", 11).textColor = NSColor.secondaryLabelColor;
+        focus = button(self, NSMakeRect(150, 24, 70, 26), @"Control", self, @selector(jump));
         stream = button(self, NSMakeRect(222, 24, 72, 26), @"Stream", self, @selector(view));
         remove = button(self, NSMakeRect(296, 24, 84, 26), @"Remove", self, @selector(revoke));
     }
@@ -195,15 +201,22 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(382 - width, 4, width, 18) xRadius:9 yRadius:9] fill];
     NSRectFill(NSMakeRect(0, NSHeight(self.bounds) - .5, NSWidth(self.bounds), .5));
 }
-- (void)update:(NSDictionary *)p active:(BOOL)hasViewer {
+- (void)update:(NSDictionary *)p active:(BOOL)hasViewer focused:(BOOL)isFocused receiveOnly:(BOOL)isReceiveOnly {
     BOOL live = hasViewer || number(p[@"active_display"]).boolValue || number(p[@"streaming"]).boolValue ||
                 number(p[@"has_viewer"]).boolValue;
-    if ([peer isEqual:p] && streaming == live) return;
+    if ([peer isEqual:p] && streaming == live && focused == isFocused && receiveOnly == isReceiveOnly) return;
+    focused = isFocused;
+    receiveOnly = isReceiveOnly;
     peer = p;
     name.stringValue = peerName(p);
     name.toolTip = name.stringValue;
     pill.stringValue = telemetry(p);
     automatic.state = number(p[@"auto_position"]).boolValue;
+    BOOL canFocus = number(p[@"online"]).boolValue && !isReceiveOnly;
+    focus.hidden = !canFocus;
+    focus.title = isFocused ? @"Return" : @"Control";
+    focus.bezelColor = isFocused ? NSColor.controlAccentColor : nil;
+    focus.toolTip = isFocused ? @"Return keyboard and pointer to this Mac" : @"Jump keyboard and pointer to this display";
     streaming = live;
     stream.title = streaming ? @"Close" : @"Stream";
     stream.enabled = number(p[@"online"]).boolValue;
@@ -211,6 +224,7 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     self.needsDisplay = YES;
 }
 - (void)autoChanged { sendAction(_host, peer, TELE_UI_ACT_TOGGLE_AUTO, automatic.state == NSControlStateValueOn); }
+- (void)jump { sendAction(_host, peer, TELE_UI_ACT_FOCUS_PEER, 0); }
 - (void)view { sendAction(_host, peer, streaming ? TELE_UI_ACT_CLOSE_DISPLAY : TELE_UI_ACT_OPEN_DISPLAY, 0); }
 - (void)resetRemove {
     confirming = NO;
@@ -262,6 +276,7 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     NSBox *footerDivider;
     TeleSheet *document, *card, *footer, *entry;
     NSButton *copyButton, *accept;
+    NSPopUpButton *rolePopup;
     NSSwitch *awaySwitch, *iconSwitch;
     NSMutableDictionary<id, TelePeerRowView *> *rows;
     NSDictionary *pairing;
@@ -333,13 +348,23 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     [entry addSubview:sas];
     button(entry, NSMakeRect(317, 3, 71, 26), @"Pair", self, @selector(pair));
     [root addSubview:entry];
-    footer = [[TeleSheet alloc] initWithFrame:NSMakeRect(16, 0, 388, 40)];
-    awaySwitch = toggle(footer, 0, 7, @"Away Mode", self, @selector(changeAway));
-    label(footer, NSMakeRect(40, 10, 86, 18), @"Away Mode", 12);
-    iconSwitch = toggle(footer, 143, 7, @"Menu Bar Icon", self, @selector(changeIcon));
+    footer = [[TeleSheet alloc] initWithFrame:NSMakeRect(16, 0, 388, 72)];
+    awaySwitch = toggle(footer, 0, 6, @"Away Mode", self, @selector(changeAway));
+    label(footer, NSMakeRect(40, 9, 86, 18), @"Away Mode", 12);
+    iconSwitch = toggle(footer, 143, 6, @"Menu Bar Icon", self, @selector(changeIcon));
     iconSwitch.toolTip = @"Can be re-enabled anytime via telesthetic menubar on or relaunching";
-    label(footer, NSMakeRect(183, 10, 110, 18), @"Menu Bar Icon", 12);
-    button(footer, NSMakeRect(332, 5, 56, 26), @"Quit", self, @selector(quit));
+    label(footer, NSMakeRect(183, 9, 110, 18), @"Menu Bar Icon", 12);
+    label(footer, NSMakeRect(0, 42, 34, 16), @"Role", 12).textColor = NSColor.secondaryLabelColor;
+    rolePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(38, 38, 130, 24) pullsDown:NO];
+    rolePopup.controlSize = NSControlSizeSmall;
+    rolePopup.font = [NSFont systemFontOfSize:11];
+    [rolePopup addItemsWithTitles:@[ @"Both", @"Receive Only", @"Control Only" ]];
+    rolePopup.accessibilityLabel = @"Device Role";
+    rolePopup.toolTip = @"Choose whether this Mac controls others, receives control, or both";
+    rolePopup.target = self;
+    rolePopup.action = @selector(changeRole);
+    [footer addSubview:rolePopup];
+    button(footer, NSMakeRect(332, 37, 56, 26), @"Quit", self, @selector(quit));
     [root addSubview:footer];
 }
 - (void)detach {
@@ -365,6 +390,16 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     [_popover close];
     sendAction(_host, nil, TELE_UI_ACT_OPEN_SETUP, 0);
     tele_mac_onboarding_present(_host);
+}
++ (uint32_t)roleFlagsForValue:(id)value {
+    if (![value isKindOfClass:NSString.class]) return 0;
+    if ([value isEqualToString:@"receive-only"] || [value isEqualToString:@"receive_only"]) return 1;
+    if ([value isEqualToString:@"control-only"] || [value isEqualToString:@"control_only"]) return 2;
+    return 0;
+}
+- (void)changeRole {
+    NSInteger index = rolePopup.indexOfSelectedItem;
+    sendAction(_host, nil, TELE_UI_ACT_SWITCH_ROLE, index >= 0 && index <= 2 ? (uint32_t)index : 0);
 }
 - (void)changeAway { sendAction(_host, nil, TELE_UI_ACT_TOGGLE_AWAY, awaySwitch.state == NSControlStateValueOn); }
 - (void)changeIcon { sendAction(_host, nil, TELE_UI_ACT_TOGGLE_MENUBAR, iconSwitch.state == NSControlStateValueOn); }
@@ -414,6 +449,12 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
     if (!show && _popover.shown) [_popover close];
     if (_status.visible != show) _status.visible = show;
     iconSwitch.state = show;
+    uint32_t roleFlags = [TeleTray roleFlagsForValue:state[@"role"]];
+    if (rolePopup.indexOfSelectedItem != (NSInteger)roleFlags) [rolePopup selectItemAtIndex:(NSInteger)roleFlags];
+    BOOL receiveOnly = roleFlags == 1;
+    NSString *focusKey = state[@"active_focus_peer"];
+    if (![focusKey isKindOfClass:NSString.class] || !focusKey.length) focusKey = nil;
+    self.canvas.activeFocusKey = focusKey;
     awaySwitch.state = number(state[@"away"] ?: state[@"away_mode"]).boolValue;
     ticket = [state[@"ticket"] isKindOfClass:NSString.class] ? state[@"ticket"] : nil;
     copyButton.enabled = ticket.length > 0;
@@ -452,7 +493,8 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
             [document addSubview:row];
         }
         [row setFrameOrigin:NSMakePoint(0, seen.count * 54)];
-        [row update:p active:[active containsObject:key]];
+        [row update:p active:[active containsObject:key]
+            focused:[TeleDisplayCanvasView isPeer:p focusedForKey:focusKey] receiveOnly:receiveOnly];
         [seen addObject:key];
     }
     for (id key in rows.allKeys)
@@ -479,14 +521,14 @@ static void sendAction(TeleMacHost *host, NSDictionary *peer, unsigned kind, uns
                                         : @"Waiting for code…";
     empty.hidden = rows.count != 0;
     CGFloat content = MAX(1, rows.count) * 54, extra = pairing ? 48 : 0;
-    CGFloat height = MIN(560, MAX(260, 300 + content + extra));
-    CGFloat viewport = height - 300 - extra;
+    CGFloat height = MIN(560, MAX(292, 332 + content + extra));
+    CGFloat viewport = height - 332 - extra;
     [document setFrameSize:NSMakeSize(384, content)];
     [scroll setFrameSize:NSMakeSize(384, viewport)];
     [card setFrameOrigin:NSMakePoint(16, 220 + viewport)];
-    [entry setFrameOrigin:NSMakePoint(16, height - 78)];
-    [footerDivider setFrameOrigin:NSMakePoint(16, height - 43)];
-    [footer setFrameOrigin:NSMakePoint(16, height - 41)];
+    [entry setFrameOrigin:NSMakePoint(16, height - 110)];
+    [footerDivider setFrameOrigin:NSMakePoint(16, height - 75)];
+    [footer setFrameOrigin:NSMakePoint(16, height - 73)];
     if (_popover.contentSize.height != height) _popover.contentSize = NSMakeSize(420, height);
 }
 @end

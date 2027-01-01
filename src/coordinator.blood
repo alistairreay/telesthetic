@@ -148,6 +148,10 @@ pub fn Coordinator.changed(mut c: Coordinator) {
 }
 
 pub fn Coordinator.capture(mut c: Coordinator) {
+    if !role_allows_capture(c.config.role) {
+        c.host_ops.push(.CaptureInput { active: false, mask: 0 })
+        return
+    }
     let mask = tele_layout.local_barrier_edge_mask(c.layout).to_i32()
     c.host_ops.push(.CaptureInput { active: mask != 0 || c.owner is .RemoteControlling { .. }, mask })
 }
@@ -321,6 +325,7 @@ pub fn Coordinator.reclaim(mut c: Coordinator, notify: bool) {
     if c.owner == .Local { return }
     if notify { c.control(c.active(), .KvmLeave { reason: 0 }) }
     c.owner = .Local
+    c.dirty = true
     c.host_ops.push(.ReleaseAllInput)
     c.capture()
     c.host_ops.push(.ShowEdgeGlow { edge_mask: 0, intensity: 0.0 })
@@ -328,6 +333,7 @@ pub fn Coordinator.reclaim(mut c: Coordinator, notify: bool) {
 
 priv fn Coordinator.cross(mut c: Coordinator, hop: tele_layout.EdgeCrossing, now: u64) {
     let .Ok(id) = try tele_proto.PeerId.from_hex(hop.to_peer) else { return }
+    if id != c.local_id && !role_allows_capture(c.config.role) { return }
     if id != c.local_id {
         let .Some(p) = c.trust.lookup(id) else { return }
         if !p.allow_kvm { return }
@@ -341,6 +347,7 @@ priv fn Coordinator.cross(mut c: Coordinator, hop: tele_layout.EdgeCrossing, now
         return
     }
     c.owner = .RemoteControlling { peer_id: id }
+    c.dirty = true
     c.capture()
     c.host_ops.push(.ShowEdgeGlow { edge_mask: hop.exit_edge.bit().to_u32(), intensity: 0.24 })
     let window = c.start_window(id, hop.exit_edge, now)
@@ -355,14 +362,14 @@ priv fn Coordinator.cross(mut c: Coordinator, hop: tele_layout.EdgeCrossing, now
 }
 
 pub fn Coordinator.on_local_input(mut c: Coordinator, e: tele_host.TeleHostInputEvent) {
-    let escape = if std.os.macos() { 53u32 } else { 1u32 }
-    if e.kind == tele_host.TELE_IN_RECLAIM || (e.kind == tele_host.TELE_IN_KEY && e.code == escape && (e.value & 1) != 0) {
+    if is_reclaim_input(e) {
         c.reclaim(true)
         c.return_window(e.timestamp_us)
         return
     }
     if e.target_id != 0 && c.proxy_input(e) { return }
     if c.owner is .ReceivingRemote { .. } { return }
+    if !role_allows_capture(c.config.role) { return }
     if c.owner == .Local && e.kind == tele_host.TELE_IN_POINTER_ABS {
         c.cx = e.x
         c.cy = e.y
@@ -499,6 +506,10 @@ pub fn Coordinator.on_control(mut c: Coordinator, id: tele_proto.PeerId, msg: te
                     c.fs_ops.push(.SaveLayout)
                 },
                 .KvmEnter { edge, pos_norm_u16, .. } => {
+                    if !role_allows_receive(c.config.role) {
+                        c.control(id, .KvmLeave { reason: 1 })
+                        return
+                    }
                     if !p.allow_kvm { return }
                     c.reclaim(false)
                     c.owner = .ReceivingRemote { peer_id: id }
@@ -544,46 +555,6 @@ pub fn Coordinator.resolve_peer(c: Coordinator, key: str) -> Option<tele_proto.P
     found
 }
 
-pub fn Coordinator.complete_setup(mut c: Coordinator, auto_position: Option<bool>) {
-    c.config.setup_completed = true
-    if auto_position is .Some(v) {
-        c.config.auto_position_default = v
-        let _ = tele_layout.set_auto_position(mut c.layout, c.local_id.to_hex(), v)
-    }
-    c.fs_ops.push(.SaveConfig)
-    c.dirty = true
-}
-
-pub fn Coordinator.rename_device(mut c: Coordinator, raw: str) -> bool {
-    let name = raw.trim()
-    if name.is_empty() || name.contains("\0") || name.contains("\n") || name.contains("\r") || char_len(name) > 64 { return false }
-    c.config.device_name = name.clone()
-    let key = c.local_id.to_hex()
-    for n in mut c.layout.peers { if n.peer_key == key { n.name = name.clone() } }
-    c.layout.generation += 1
-    c.fs_ops.push(.SaveConfig)
-    c.changed()
-    true
-}
-
-pub fn Coordinator.set_menubar_icon(mut c: Coordinator, visible: bool) {
-    c.config.show_menubar_icon = visible
-    c.fs_ops.push(.SaveConfig)
-    c.dirty = true
-}
-
-pub fn Coordinator.on_ui_text_action(mut c: Coordinator, action: tele_host.TeleHostUiAction, text: str, _now_us: u64) {
-    if action.kind == tele_host.TELE_UI_ACT_RENAME_DEVICE { let _ = c.rename_device(text) }
-    if action.kind == tele_host.TELE_UI_ACT_PAIR_TICKET && c.pending.is_none() {
-        let ticket = text.trim()
-        if ticket.starts_with("tele1:") && ticket.len() >= 70 && ticket.len() <= 4096 &&
-            !ticket.contains(" ") && !ticket.contains("\n") && !ticket.contains("\r") {
-            c.net_ops.push(.ConnectTicket(ticket.clone()))
-            c.dirty = true
-        }
-    }
-}
-
 pub fn Coordinator.on_ui_action(mut c: Coordinator, action: tele_host.TeleHostUiAction, now_us: u64) {
     let target = combine_target_id(action.target_lo, action.target_hi)
     let enabled = action.flags != 0
@@ -609,6 +580,8 @@ pub fn Coordinator.on_ui_action(mut c: Coordinator, action: tele_host.TeleHostUi
             c.dirty = true
         },
         16 => c.set_menubar_icon(enabled),
+        17 => if role_from_flag(action.flags) is .Some(role) { let _ = c.set_role(role, now_us) },
+        18 => c.focus_peer_by_target(target, now_us),
         _ => {
             if action.kind == 15 && target == 0 { return c.close_viewers(now_us) }
             let selected: Option<tele_proto.PeerId> = .None
@@ -639,6 +612,8 @@ pub fn Coordinator.on_ui_action(mut c: Coordinator, action: tele_host.TeleHostUi
 pub fn Coordinator.build_ui_state_json(c: Coordinator) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
+    w.field("role", c.config.role)
+    w.field("active_focus_peer", c.active_focus_peer_hex())
     w.field("device_name", c.config.device_name)
     w.field("show_menubar_icon", c.config.show_menubar_icon)
     w.field("ticket", c.local_ticket)

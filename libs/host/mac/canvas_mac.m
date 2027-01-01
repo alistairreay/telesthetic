@@ -94,6 +94,10 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     [line stroke];
 }
 
+@interface TeleDisplayCanvasView ()
+@property(nonatomic, copy) NSString *activeFocusKey;
+@end
+
 @implementation TeleDisplayCanvasView {
     NSRect world;
     CGFloat zoom;
@@ -103,6 +107,18 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     NSArray *pending, *siblings;
     NSTrackingArea *tracking;
 }
++ (BOOL)isPeer:(NSDictionary *)peer focusedForKey:(NSString *)focusKey {
+    return [focusKey isKindOfClass:NSString.class] && focusKey.length &&
+           [peer[@"peer_key"] isKindOfClass:NSString.class] && [focusKey isEqualToString:peer[@"peer_key"]];
+}
+
+- (void)setActiveFocusKey:(NSString *)key {
+    if (![key isKindOfClass:NSString.class] || !key.length) key = nil;
+    if (_activeFocusKey == key || [_activeFocusKey isEqualToString:key]) return;
+    _activeFocusKey = [key copy];
+    self.needsDisplay = YES;
+}
+
 + (NSPoint)snappedOriginForRect:(NSRect)rect
                        siblings:(NSArray<NSValue *> *)others
                          radius:(CGFloat)radius
@@ -174,8 +190,22 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     }
     if (value(p[@"away"]) || value(p[@"away_from_desk"]))
         [tile setLineDash:(CGFloat[]){3, 2} count:2 phase:0];
-    [(lifted ? NSColor.controlAccentColor : border) setStroke];
-    tile.lineWidth = lifted ? 1.25 : local ? 1 : .5;
+    if ([TeleDisplayCanvasView isPeer:p focusedForKey:_activeFocusKey]) {
+        NSColor *accent = NSColor.controlAccentColor;
+        NSBezierPath *halo = rounded(NSInsetRect(r, -1.5, -1.5), 9.5);
+        [[accent colorWithAlphaComponent:.16] setStroke];
+        halo.lineWidth = 3;
+        [halo stroke];
+        if (!local) {
+            [[accent colorWithAlphaComponent:.05] setFill];
+            [tile fill];
+        }
+        [[accent colorWithAlphaComponent:.80] setStroke];
+        tile.lineWidth = lifted ? 1.5 : 1.35;
+    } else {
+        [(lifted ? NSColor.controlAccentColor : border) setStroke];
+        tile.lineWidth = lifted ? 1.25 : local ? 1 : .5;
+    }
     [tile stroke];
     if (NSWidth(r) < 14 || NSHeight(r) < 12) return;
     [NSGraphicsContext saveGraphicsState];
@@ -295,6 +325,7 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     }
     if (hit != hover) {
         hover = hit;
+        self.toolTip = hover ? @"Drag to arrange · Double-click to control" : nil;
         self.needsDisplay = YES;
         [(hover ? NSCursor.openHandCursor : NSCursor.arrowCursor) set];
     }
@@ -307,6 +338,7 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
 }
 - (void)mouseExited:(NSEvent *)event {
     (void)event;
+    self.toolTip = nil;
     if (!drag && hover) {
         hover = nil;
         [NSCursor.arrowCursor set];
@@ -317,6 +349,14 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     anchor = [self convertPoint:event.locationInWindow fromView:nil];
     [self updateHover:anchor];
     if (!hover || zoom <= 0) return;
+    if (event.clickCount == 2 && value(hover[@"online"])) {
+        TeleHostUiAction a = telePeerAction(hover, TELE_UI_ACT_FOCUS_PEER);
+        tele_mac_ui_push_action(self.host, &a);
+        [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternGeneric
+                                                         performanceTime:NSHapticFeedbackPerformanceTimeNow];
+        return;
+    }
+    self.toolTip = nil;
     drag = hover;
     snap = (Snap){.origin = displayRect(drag).origin};
     NSMutableArray *boxes = [NSMutableArray array];
@@ -338,6 +378,7 @@ static void segment(BOOL swap, CGFloat x, CGFloat start, CGFloat end, BOOL guide
     self.needsDisplay = YES;
 }
 - (void)finishDrag {
+    self.toolTip = nil;
     drag = hover = nil;
     siblings = nil;
     if (pending) [self updatePeers:pending];

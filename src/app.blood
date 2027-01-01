@@ -520,6 +520,22 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
     let n = args.len()
     if n == 0 { return "empty command" }
     let verb = args[0]
+    if verb == "role" {
+        if n == 1 { return c.config.role.clone() }
+        if n == 2 && c.set_role(args[1], now) { return "ok" }
+        return "expected bidirectional, receive-only or control-only"
+    }
+    if verb == "focus" {
+        return match c.focus_peer(std.text.join(args.slice(1, n), " "), now) {
+            .Ok(name) => "focused $name",
+            .Err(e) => e.clone(),
+        }
+    }
+    if verb == "pending-pair" && n == 1 { return pending_pair_json(c) }
+    if verb == "pair-cancel" && n == 1 {
+        c.cancel_pair()
+        return "ok"
+    }
     if verb == "status" || (verb == "layout" && n == 2 && args[1] == "show") {
         return c.build_ui_state_json()
     }

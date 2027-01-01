@@ -1,0 +1,193 @@
+namespace tele_core
+
+test "receive-only keeps inbound KVM and clipboard while disabling outbound capture" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    assert handle_command(mut a, "role receive-only", 8) == "ok"
+    assert handle_command(mut a, "role", 9) == "receive-only"
+    if a.host_ops.pop()? is .CaptureInput { active, mask } { assert !active && mask == 0 }
+    else { assert false }
+    cross_right(mut a)
+    assert a.owner == .Local && a.net_ops.is_empty()
+    assert handle_command(mut a, "focus 02", 11) == "receive-only mode cannot control remote peers"
+    assert b.focus_peer("01", 12).is_ok()
+    deliver(mut b, mut a, 13)
+    assert a.owner is .ReceivingRemote { .. }
+    b.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 42, value: 1 })
+    let clip = tele_host.ClipboardSnapshot { meta: tele_host.TeleHostClipMeta { format: 1 }, data: std.bytes.of_str("hello") }
+    b.on_clipboard_snapshot(clip)
+    deliver(mut b, mut a, 14)
+    let injected = false
+    for op in a.host_ops { if op is .Inject(e) { injected = e.code == 42 } }
+    assert injected
+    let host = tele_host.SimHost.new()
+    execute_sim_host_ops(mut a, mut host)
+    assert host.clipboard.data == clip.data
+    assert a.set_role("control-only", 15)
+    assert a.owner == .Local
+    let released = false
+    for op in a.host_ops { if op is .ReleaseAllInput { released = true } }
+    assert released
+    deliver(mut a, mut b, 16)
+    assert b.owner == .Local
+    assert b.focus_peer("01", 17).is_ok()
+    deliver(mut b, mut a, 18)
+    assert a.owner == .Local
+    let refused = false
+    for op in a.net_ops {
+        if op is .Control { msg, .. } { if msg is .KvmLeave { reason } { refused = reason == 1 } }
+    }
+    assert refused
+}
+
+test "receive-only retains BLE triggered ultrasonic ranging" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    assert a.set_role("receive-only", 9)
+    let id = b.local_id
+    a.on_ble(id, -42, 100)
+    a.on_ble(id, -62, 200)
+    a.on_ble(id, -62, 300)
+    a.on_ble(id, -62, 400301)
+    assert a.ranging.is_some()
+}
+
+test "receive-only updates layout after IMU settling and stereo ranging" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    assert a.set_role("receive-only", 9)
+    let id = b.local_id
+    for round in 0u64..2 {
+        let start = round * 1000000
+        move_and_settle(mut a, start)
+        assert a.ranging.is_some()
+        deliver(mut a, mut b, start + 501000)
+        a.on_audio(stereo_round(100, 1780), start + 510000)
+        b.on_audio(stereo_round(240, 1640), start + 800000)
+        deliver(mut b, mut a, start + 900000)
+    }
+    if a.spatial.placement(peer_num_id(id)) is .Some(p) {
+        assert p.source == .Acoustic && p.edge == .Left
+    } else { assert false }
+}
+
+test "role UI flags restore capture and reclaim outbound focus" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    for flag in [2u32, 1, 99, 0] {
+        a.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_SWITCH_ROLE, flags: flag }, 10)
+        let expected = if flag == 99 { "receive-only" } else { role_from_flag(flag) ?? "" }
+        assert a.config.role == expected
+        let v = std.json.decode<std.json.Value>(a.build_ui_state_json())?
+        assert label(v, "role") == expected
+    }
+    if a.host_ops.pop()? is .CaptureInput { active, mask } { assert active && mask != 0 }
+    else { assert false }
+    assert a.focus_peer("02", 11).is_ok()
+    assert !a.set_role("bad", 12)
+    assert a.owner is .RemoteControlling { .. }
+    assert a.set_role("receive-only", 13)
+    assert a.owner == .Local
+    assert a.active_focus_peer_hex().is_empty()
+}
+
+test "focus resolves names and prefixes and UI toggles return to local" {
+    let a = device(1)
+    let id = device(2).local_id
+    let other = device(3).local_id
+    a.trust.trust(tele_net.TrustedPeer { peer_id: id, name: "Study Desk", allow_kvm: true })
+    a.trust.trust(tele_net.TrustedPeer { peer_id: other, name: "Tablet" })
+    a.register(id, "Study Desk", true)
+    a.register(other, "Tablet", true)
+    assert handle_command(mut a, "focus sTuDy Desk", 1) == "focused Study Desk"
+    assert a.cx == 960 && a.cy == 540 && a.dirty
+    let json = std.json.decode<std.json.Value>(a.build_ui_state_json())?
+    assert label(json, "active_focus_peer") == id.to_hex()
+    assert handle_command(mut a, "focus 0", 2) == "ambiguous peer"
+    assert handle_command(mut a, "focus tablet", 3) == "peer does not allow KVM"
+    assert handle_command(mut a, "focus nowhere", 4) == "unknown peer"
+    assert a.focus_peer(" ", 5).err() == .Some("missing peer")
+    assert a.active() == id
+    assert handle_command(mut a, "focus local", 6) == "focused local"
+    assert a.owner == .Local
+    let action = tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_FOCUS_PEER,
+        target_lo: peer_id_lo(id), target_hi: peer_id_hi(id) }
+    a.on_ui_action(action, 7)
+    assert a.active() == id
+    a.on_ui_action(action, 8)
+    assert a.owner == .Local
+    assert a.focus_peer(" 02 ", 9).is_ok()
+    a.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_FOCUS_PEER }, 10)
+    assert a.owner == .Local
+    assert tele_layout.set_peer_online(mut a.layout, id.to_hex(), false)
+    assert handle_command(mut a, "focus 02", 11) == "peer is offline"
+    for code in [53u32, 1] {
+        let key = tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code, value: MOD_CTRL_ALT_MASK | 1 }
+        assert is_reclaim_input(key)
+        key.value = MOD_CTRL_ALT_MASK
+        assert !is_reclaim_input(key)
+    }
+}
+
+test "one tap confirmation reads both live JSON formats and preserves six digits" {
+    let a = device(1)
+    let b = device(2)
+    assert parse_pending_pair(handle_command(mut b, "pending-pair", 0)).is_none()
+    a.start_pairing(b.local_id, 11)
+    deliver(mut a, mut b, 1)
+    let info = parse_pending_pair(handle_command(mut b, "pending-pair", 2)) ?? fail CoreError.Config
+    let status = parse_pending_pair(b.build_ui_state_json()) ?? fail CoreError.Config
+    assert status.sas == info.sas && status.name == info.name && status.code_num == info.code_num
+    assert handle_command(mut b, "accept ${info.sas}", 3) == "ok"
+    assert b.local_yes
+    assert handle_command(mut b, "pair-cancel", 4) == "ok"
+    assert parse_pending_pair(b.build_ui_state_json()).is_none()
+    let sample = PendingPairInfo { name: "Tablet", sas: "123456", code_num: 123456 }
+    assert format_pair_prompt(sample) == "Pair request from Tablet\nVerification code:  123 456\nConfirm match? [Y/n]: "
+    sample.name = ""
+    assert format_pair_prompt(sample).contains("from nearby device")
+    for yes in ["", "y", "YES\n"] { assert parse_confirm_answer(yes) == .Some(true) }
+    for no in ["n", " No "] { assert parse_confirm_answer(no) == .Some(false) }
+    assert parse_confirm_answer("maybe").is_none()
+}
+
+test "legacy role defaults and offline role changes persist to config and status" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tele-role-")?
+        defer dir.close()?
+        let home = dir.path()
+        let opts: Option<str> = .Some(home.clone())
+        assert decode_config_compat("{}", opts)?.role == "bidirectional"
+        assert (try decode_config_compat("{\"role\":\"invalid\"}", opts)) is .Err(.Config)
+        assert command_cli(home, "role receive-only") == "ok"
+        assert command_cli(home, "role") == "receive-only"
+        assert load_config(opts)?.role == "receive-only"
+        assert std.sys.Fs.read_text("$home/state.json")?.contains("\"role\":\"receive-only\"")
+    }
+}
+
+test "noninteractive tablet setup persists receive-only" {
+    provide { std.sys.Host, tele_host.HostFfi, tele_net.IrohFfi } {
+        let dir = std.r#test.TempDir.with_prefix("tele-tablet-")?
+        defer dir.close()?
+        let home = dir.path()
+        let opts = SetupOptions { home: .Some(home.clone()), role: .Some("receive-only"), non_interactive: true }
+        if run_setup_cli(opts) is .Err(e) { fail e }
+        assert std.sys.Fs.read_text("$home/config.json")?.contains("\"role\":\"receive-only\"")
+    }
+}
+
+test "pair prompt retries invalid answers and treats EOF as cancellation" {
+    provide { std.sys.Stdio.Capture } {
+        let info = PendingPairInfo { name: "Desk", sas: "012345", code_num: 12345 }
+        std.sys.Stdio.Capture.feed_text("maybe\n\n")
+        assert prompt_pair(info).ok() == .Some(true)
+        let prompt = format_pair_prompt(info)
+        assert std.sys.Stdio.Capture.stdout_text()? == "${prompt}${prompt}"
+        assert prompt_pair(info).ok() == .Some(false)
+    }
+}

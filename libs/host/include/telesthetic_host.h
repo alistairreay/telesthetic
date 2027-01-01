@@ -82,6 +82,8 @@ extern "C" {
 #define TELE_UI_ACT_PAIR_TICKET   14u
 #define TELE_UI_ACT_CLOSE_DISPLAY 15u
 #define TELE_UI_ACT_TOGGLE_MENUBAR 16u
+#define TELE_UI_ACT_SWITCH_ROLE   17u
+#define TELE_UI_ACT_FOCUS_PEER    18u
 
 typedef struct TeleHostClock {
     uint64_t monotonic_us;

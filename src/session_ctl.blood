@@ -1,0 +1,199 @@
+namespace tele_core
+
+pub fn Coordinator.complete_setup(mut c: Coordinator, auto_position: Option<bool>) {
+    c.config.setup_completed = true
+    if auto_position is .Some(v) {
+        c.config.auto_position_default = v
+        let _ = tele_layout.set_auto_position(mut c.layout, c.local_id.to_hex(), v)
+    }
+    c.fs_ops.push(.SaveConfig)
+    c.dirty = true
+}
+
+pub fn Coordinator.rename_device(mut c: Coordinator, raw: str) -> bool {
+    let name = raw.trim()
+    if name.is_empty() || name.contains("\0") || name.contains("\n") || name.contains("\r") || char_len(name) > 64 { return false }
+    c.config.device_name = name.clone()
+    let key = c.local_id.to_hex()
+    for n in mut c.layout.peers { if n.peer_key == key { n.name = name.clone() } }
+    c.layout.generation += 1
+    c.fs_ops.push(.SaveConfig)
+    c.changed()
+    true
+}
+
+pub fn Coordinator.set_menubar_icon(mut c: Coordinator, visible: bool) {
+    c.config.show_menubar_icon = visible
+    c.fs_ops.push(.SaveConfig)
+    c.dirty = true
+}
+
+pub fn Coordinator.on_ui_text_action(mut c: Coordinator, action: tele_host.TeleHostUiAction, text: str, _now_us: u64) {
+    if action.kind == tele_host.TELE_UI_ACT_RENAME_DEVICE { let _ = c.rename_device(text) }
+    if action.kind == tele_host.TELE_UI_ACT_PAIR_TICKET && c.pending.is_none() {
+        let ticket = text.trim()
+        if ticket.starts_with("tele1:") && ticket.len() >= 70 && ticket.len() <= 4096 &&
+            !ticket.contains(" ") && !ticket.contains("\n") && !ticket.contains("\r") {
+            c.net_ops.push(.ConnectTicket(ticket.clone()))
+            c.dirty = true
+        }
+    }
+}
+
+pub const ROLE_BIDIRECTIONAL: str = "bidirectional"
+pub const ROLE_RECEIVE_ONLY: str = "receive-only"
+pub const ROLE_CONTROL_ONLY: str = "control-only"
+pub const MOD_CTRL_ALT_MASK: u32 = 786432
+
+pub fn is_valid_role(role: str) -> bool {
+    role == ROLE_BIDIRECTIONAL || role == ROLE_RECEIVE_ONLY || role == ROLE_CONTROL_ONLY
+}
+
+pub fn role_allows_capture(role: str) -> bool { role != ROLE_RECEIVE_ONLY }
+pub fn role_allows_receive(role: str) -> bool { role != ROLE_CONTROL_ONLY }
+
+pub fn role_from_flag(flag: u32) -> Option<str> {
+    match flag {
+        0 => .Some(ROLE_BIDIRECTIONAL),
+        1 => .Some(ROLE_RECEIVE_ONLY),
+        2 => .Some(ROLE_CONTROL_ONLY),
+        _ => .None,
+    }
+}
+
+pub fn role_to_flag(role: str) -> u32 {
+    if role == ROLE_RECEIVE_ONLY { 1 } else if role == ROLE_CONTROL_ONLY { 2 } else { 0 }
+}
+
+pub fn is_reclaim_input(e: tele_host.TeleHostInputEvent) -> bool {
+    if e.kind == tele_host.TELE_IN_RECLAIM { return true }
+    if e.kind != tele_host.TELE_IN_KEY || (e.value & 1) == 0 { return false }
+    let escape = if std.os.macos() { 53u32 } else { 1u32 }
+    e.code == escape || ((e.code == 53 || e.code == 1) && (e.value & MOD_CTRL_ALT_MASK) == MOD_CTRL_ALT_MASK)
+}
+
+priv fn Coordinator.focus_local(mut c: Coordinator, now: u64) {
+    if c.owner is .RemoteControlling { .. } { c.return_window(now) }
+    c.reclaim(true)
+}
+
+pub fn Coordinator.set_role(mut c: Coordinator, role: str, now: u64) -> bool {
+    if !is_valid_role(role) { return false }
+    c.config.role = role.clone()
+    if (!role_allows_capture(role) && c.owner is .RemoteControlling { .. }) ||
+        (!role_allows_receive(role) && c.owner is .ReceivingRemote { .. }) {
+        c.focus_local(now)
+    } else { c.capture() }
+    c.fs_ops.push(.SaveConfig)
+    c.dirty = true
+    true
+}
+
+pub fn Coordinator.active_focus_peer_hex(c: Coordinator) -> str {
+    if c.owner is .RemoteControlling { peer_id } { return peer_id.to_hex() }
+    ""
+}
+
+priv fn Coordinator.focus_id(c: Coordinator, key: str) -> Result<tele_proto.PeerId, str> {
+    let found: Option<tele_proto.PeerId> = .None
+    let ambiguous = false
+    for p in c.trust.peers_view() {
+        let hex = p.peer_id.to_hex()
+        if hex == key { return .Ok(p.peer_id) }
+        if hex.starts_with(key) || std.text.ascii_lower_str(p.name) == key {
+            ambiguous = found.is_some()
+            found = .Some(p.peer_id)
+        }
+    }
+    if ambiguous { return .Err("ambiguous peer") }
+    let .Some(id) = found else { return .Err("unknown peer") }
+    .Ok(id)
+}
+
+pub fn Coordinator.focus_peer(mut c: Coordinator, query: str, now: u64) -> Result<str, str> {
+    let key = std.text.ascii_lower_str(query.trim())
+    if key.is_empty() { return .Err("missing peer") }
+    if key == "local" || key == "self" || key == "back" {
+        c.focus_local(now)
+        return .Ok("local")
+    }
+    if !role_allows_capture(c.config.role) { return .Err("receive-only mode cannot control remote peers") }
+    let id = match c.focus_id(key) { .Ok(value) => value, .Err(e) => return .Err(e.clone()) }
+    let .Some(p) = c.trust.lookup(id) else { return .Err("unknown peer") }
+    let .Some(n) = tele_layout.get_peer(c.layout, id.to_hex()) else { return .Err("peer is offline") }
+    if !n.online { return .Err("peer is offline") }
+    if !p.allow_kvm { return .Err("peer does not allow KVM") }
+    let name = p.name.clone()
+    if !n.displays.is_empty() {
+        let d = n.displays[0]
+        c.cx = d.x.saturating_add((d.width / 2).to_i32())
+        c.cy = d.y.saturating_add((d.height / 2).to_i32())
+    }
+    if c.owner != (KvmOwner.RemoteControlling { peer_id: id }) { c.focus_local(now) }
+    c.owner = .RemoteControlling { peer_id: id }
+    c.control(id, .KvmEnter { edge: tele_proto.EDGE_RIGHT, pos_norm_u16: 32768,
+        active_drag_window: 0, active_drag_files: false })
+    c.capture()
+    c.host_ops.push(.ShowEdgeGlow { edge_mask: tele_layout.Edge.Right.bit().to_u32(), intensity: 0.24 })
+    c.catch_up(id)
+    c.dirty = true
+    .Ok(name)
+}
+
+pub fn Coordinator.focus_peer_by_target(mut c: Coordinator, target: u64, now: u64) {
+    if target == 0 { return c.focus_local(now) }
+    let selected: Option<tele_proto.PeerId> = .None
+    for p in c.trust.peers_view() {
+        if peer_num_id(p.peer_id) == target {
+            if selected.is_some() { return }
+            selected = .Some(p.peer_id)
+        }
+    }
+    let .Some(id) = selected else { return }
+    if c.active_focus_peer_hex() == id.to_hex() { return c.focus_local(now) }
+    let _ = c.focus_peer(id.to_hex(), now)
+}
+
+pub struct PendingPairInfo {
+    pub name: str
+    pub sas: str
+    pub code_num: u32
+}
+
+pub fn pending_pair_json(c: Coordinator) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if c.pairing.state is .PendingLocalConfirm { device_name, sas_code, .. } {
+        w.field("pending", true)
+        w.field("name", device_name)
+        w.field("sas", tele_proto.format_sas_code(sas_code))
+        w.field("sas_grouped", tele_proto.format_sas_code_grouped(sas_code))
+        w.field("code_num", sas_code)
+    } else { w.field("pending", false) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn parse_pending_pair(json: str) -> Option<PendingPairInfo> {
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return .None }
+    let pair = if field(v, "pending").as_bool() == .Some(true) { v.clone() } else { field(v, "pairing") }
+    let .Some(code) = field(pair, "code_num").as_u64() else { return .None }
+    if code > 999999 { return .None }
+    let sas = tele_proto.format_sas_code(code.to_u32())
+    if field(pair, "sas").as_str() != .Some(sas.clone()) { return .None }
+    .Some(PendingPairInfo { name: field(pair, "name").as_str() ?? "", sas, code_num: code.to_u32() })
+}
+
+pub fn format_pair_prompt(info: PendingPairInfo) -> str {
+    let name = if info.name.is_empty() { "nearby device" } else { info.name.clone() }
+    let code = tele_proto.format_sas_code_grouped(info.code_num)
+    "Pair request from $name\nVerification code:  $code\nConfirm match? [Y/n]: "
+}
+
+pub fn parse_confirm_answer(raw: str) -> Option<bool> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "" | "y" | "yes" => .Some(true),
+        "n" | "no" => .Some(false),
+        _ => .None,
+    }
+}

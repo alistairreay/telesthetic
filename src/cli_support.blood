@@ -124,6 +124,9 @@ pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.E
     let state = if response.is_some() { "running" } else { "offline" }
     let lines = Vec.new<str>()
     lines.push("${label(v, "device_name")}  ·  $state")
+    lines.push("Role  ${field(v, "role").as_str() ?? ROLE_BIDIRECTIONAL}")
+    let focus = field(v, "active_focus_peer").as_str() ?? ""
+    if !focus.is_empty() { lines.push("Active focus  $focus") }
     lines.push("Node  ${label(v, "local_id")}")
     lines.push("BLE  ${label(v, "ble_status")}    Away  ${std.text.show(field(v, "away"))}")
     if response.is_some() && field(v, "pairing") is .Object { .. } {
@@ -143,15 +146,83 @@ pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.E
 
 pub fn command_cli(home: str, cmd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if send_ctl_command(home, cmd, 600) is .Some(reply) { return reply.clone() }
+    if cmd == "role" {
+        let .Ok(cfg) = try load_config(.Some(home.clone())) else { return "cannot load offline state" }
+        return cfg.role.clone()
+    }
     let read = cmd == "layout show" || cmd == "away list"
-    if !read && !cmd.starts_with("menubar ") && !cmd.starts_with("layout snap ") && !cmd.starts_with("auto-position ") && !cmd.starts_with("revoke ") {
+    if !read && !cmd.starts_with("role ") && !cmd.starts_with("menubar ") && !cmd.starts_with("layout snap ") && !cmd.starts_with("auto-position ") && !cmd.starts_with("revoke ") {
         return "daemon unavailable"
     }
     let .Ok(c) = try offline(home) else { return "cannot load offline state" }
     let result = handle_command(mut c, cmd, std.sys.Clock.now() / 1000)
     if read || result != "ok" { return result }
-    if cmd.starts_with("menubar ") && (try save_config(c.config)).is_err() { return "cannot save config" }
+    if (cmd.starts_with("role ") || cmd.starts_with("menubar ")) && (try save_config(c.config)).is_err() { return "cannot save config" }
+    if cmd.starts_with("role ") {
+        if (try atomic_write("$home/state.json", c.build_ui_state_json())).is_err() { return "cannot save offline state" }
+        return result
+    }
     if (try save_trust(home, c.trust)).is_err() || (try save_layout(home, c.layout)).is_err() ||
         (try atomic_write("$home/state.json", c.build_ui_state_json())).is_err() { return "cannot save offline state" }
     result
+}
+
+priv fn prompt_pair(info: PendingPairInfo) -> Result<bool, str> needs { std.sys.Stdio } {
+    let prompt = format_pair_prompt(info)
+    if (try std.sys.Stdio.write_out(prompt)).is_err() { return .Err("stdout unavailable") }
+    loop {
+        let bytes = std.bytes.Bytes.with_capacity(4096)
+        let .Ok(count) = try std.sys.Stdio.read_in(mut bytes) else { return .Err("stdin unavailable") }
+        if count == 0 { return .Ok(false) }
+        let .Ok(raw) = try bytes.to_str() else { return .Err("invalid input") }
+        let lines = raw.split("\n")
+        for i in 0..lines.len() {
+            if i + 1 == lines.len() && lines[i].is_empty() { break }
+            if parse_confirm_answer(lines[i]) is .Some(answer) { return .Ok(answer) }
+            if (try std.sys.Stdio.write_out(prompt)).is_err() { return .Err("stdout unavailable") }
+        }
+    }
+}
+
+priv fn confirm_pending(home: str, info: PendingPairInfo, assume_yes: bool) -> Result<str, str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if !assume_yes {
+        match prompt_pair(info) {
+            .Ok(true) => {},
+            .Ok(false) => {
+                let _ = send_ctl_command(home, "pair-cancel", 600)
+                return .Err("Pairing cancelled.")
+            },
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    let reply = send_ctl_command(home, "accept ${info.sas}", 600) ?? "daemon unavailable"
+    if reply == "ok" { .Ok(reply) } else { .Err(reply) }
+}
+
+pub fn accept_pending_cli(home: str, assume_yes: bool) -> Result<str, str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let .Some(json) = send_ctl_command(home, "status", 600) else { return .Err("daemon unavailable") }
+    let .Some(info) = parse_pending_pair(json) else {
+        return .Err("No pending pairing request. Start pairing from your other device, or run telesthetic pair-wait.")
+    }
+    confirm_pending(home, info, assume_yes)
+}
+
+pub fn pair_wait_cli(home: str, timeout_secs: u64, assume_yes: bool) -> Result<str, str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if (try std.sys.Stdio.write_out("Waiting for a nearby device to start pairing (BLE + LAN)…\n")).is_err() {
+        return .Err("stdout unavailable")
+    }
+    let start = std.sys.Clock.now()
+    let limit = timeout_secs * 1000000000
+    while std.sys.Clock.now() - start < limit {
+        let poll = std.sys.Clock.now()
+        if send_ctl_command(home, "pending-pair", 250) is .Some(json) {
+            if parse_pending_pair(json) is .Some(info) { return confirm_pending(home, info, assume_yes) }
+        }
+        let elapsed = (std.sys.Clock.now() - poll) / 1000000
+        if elapsed < 250 { std.sys.Clock.sleep(std.time.millis(250 - elapsed.to_i64())) }
+    }
+    .Err("Timed out waiting for a pairing request.")
 }

@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <unistd.h>
 
+_Static_assert(TELE_UI_ACT_SWITCH_ROLE == 17u, "Switch role ABI");
+_Static_assert(TELE_UI_ACT_FOCUS_PEER == 18u, "Focus peer ABI");
+
 #define BAD TELE_HOST_ERR_ARG
 
 @interface ChangingBoard : TeleLocalPasteboard
@@ -237,10 +240,13 @@ static void exportedSymbols(void) {
         assert(exports[i]);
 }
 
+extern TeleHostUiAction telePeerAction(NSDictionary *, unsigned);
 @interface TeleTray : NSObject
++ (uint32_t)roleFlagsForValue:(id)value;
 + (BOOL)parseSasCode:(NSString *)input outCode:(uint32_t *)outCode;
 @end
 @interface TeleDisplayCanvasView (Testing)
++ (BOOL)isPeer:(NSDictionary *)peer focusedForKey:(NSString *)focusKey;
 + (NSPoint)snappedOriginForRect:(NSRect)rect
                        siblings:(NSArray<NSValue *> *)siblings
                          radius:(CGFloat)radius
@@ -331,6 +337,38 @@ static void textActions(uint32_t host, TeleMacHost *h) {
 + (NSString *)privacyURLStringForKind:(uint32_t)kind;
 @end
 
+static void roleAndFocus(uint32_t host, TeleMacHost *h) {
+    assert(!NSApp);
+    assert([TeleTray roleFlagsForValue:@"receive-only"] == 1);
+    assert([TeleTray roleFlagsForValue:@"receive_only"] == 1);
+    assert([TeleTray roleFlagsForValue:@"control-only"] == 2);
+    assert([TeleTray roleFlagsForValue:@"control_only"] == 2);
+    assert([TeleTray roleFlagsForValue:@"bidirectional"] == 0);
+    assert([TeleTray roleFlagsForValue:@"unknown"] == 0);
+    assert([TeleTray roleFlagsForValue:nil] == 0);
+    assert([TeleTray roleFlagsForValue:@1] == 0);
+    NSDictionary *peer = h->ui.parsed[@"peers"][0];
+    assert([TeleDisplayCanvasView isPeer:peer focusedForKey:h->ui.parsed[@"active_focus_peer"]]);
+    assert(![TeleDisplayCanvasView isPeer:peer focusedForKey:@"other"]);
+    assert(![TeleDisplayCanvasView isPeer:peer focusedForKey:nil]);
+    assert(![TeleDisplayCanvasView isPeer:peer focusedForKey:(id)NSNull.null]);
+    assert(![TeleDisplayCanvasView isPeer:@{@"peer_key": @""} focusedForKey:@""]);
+    assert(![TeleDisplayCanvasView isPeer:@{@"peer_key": @1} focusedForKey:@"1"]);
+
+    TeleHostUiAction out;
+    for (uint32_t flags = 0; flags <= 2; flags++) {
+        TeleHostUiAction role = {.kind = TELE_UI_ACT_SWITCH_ROLE, .flags = flags};
+        tele_mac_ui_push_action(h, &role);
+        assert(tele_host_ui_poll_action(host, &out) == 1);
+        assert(out.kind == TELE_UI_ACT_SWITCH_ROLE && out.flags == flags);
+    }
+    TeleHostUiAction focus = telePeerAction(peer, TELE_UI_ACT_FOCUS_PEER);
+    tele_mac_ui_push_action(h, &focus);
+    assert(tele_host_ui_poll_action(host, &out) == 1);
+    assert(out.kind == TELE_UI_ACT_FOCUS_PEER && out.target_lo == 12 && out.target_hi == 3);
+    assert(!NSApp);
+}
+
 static void ui(uint32_t host, TeleMacHost *h) {
     textActions(host, h);
     for (NSString *state in @[ @"{\"show_menubar_icon\":false}", @"{\"show_menubar_icon\":true}" ]) {
@@ -377,7 +415,8 @@ static void ui(uint32_t host, TeleMacHost *h) {
     }
     assert(TELE_UI_ACT_COMPLETE_SETUP == 9 && TELE_UI_ACT_OPEN_PRIVACY == 10);
     const uint8_t json[] =
-        "{\"peers\":[{\"id_lo\":12,\"id_hi\":3,\"name\":\"Desk\",\"online\":true,\"auto_position\":true,"
+        "{\"role\":\"receive-only\",\"active_focus_peer\":\"desk\",\"peers\":[{\"peer_key\":\"desk\","
+        "\"id_lo\":12,\"id_hi\":3,\"name\":\"Desk\",\"online\":true,\"auto_position\":true,"
         "        \"away\":false,\"x\":-1920,\"y\":0,\"width\":1920,\"height\":1080,\"scale_milli\":1000},"
         "        "
         "{\"id\":4294967297,\"name\":\"Laptop\",\"online\":false}],\"pairing\":{\"sas\":\"001234\"},\"away\":"
@@ -385,6 +424,10 @@ static void ui(uint32_t host, TeleMacHost *h) {
     assert(!tele_host_ui_update_state_json(host, json, sizeof json - 1));
     NSDictionary *state = h->ui.parsed;
     assert([state[@"peers"] count] == 2);
+    assert([h->ui.parsed[@"role"] isEqualToString:@"receive-only"]);
+    assert([h->ui.parsed[@"active_focus_peer"] isEqualToString:@"desk"]);
+    assert(TELE_UI_ACT_SWITCH_ROLE == 17 && TELE_UI_ACT_FOCUS_PEER == 18);
+    roleAndFocus(host, h);
     assert(tele_host_ui_update_state_json(host, json, 5) == BAD);
     assert(tele_host_ui_update_state_json(host, (const uint8_t *)"[]", 2) == BAD);
     const uint8_t trailing[] = "{\"x\":[1,]}";
@@ -399,11 +442,11 @@ static void ui(uint32_t host, TeleMacHost *h) {
            TELE_UI_ACT_CLOSE_DISPLAY == 15 && TELE_UI_ACT_TOGGLE_MENUBAR == 16);
     TeleHostUiAction action;
     assert(!tele_host_ui_poll_action(host,&action));
-    for (unsigned kind = 1; kind <= TELE_UI_ACT_TOGGLE_MENUBAR; kind++) {
+    for (unsigned kind = 1; kind <= TELE_UI_ACT_FOCUS_PEER; kind++) {
         action = (TeleHostUiAction){.kind = kind, .flags = 3, .target_lo = 42, .code_num = 1234};
         tele_mac_ui_push_action(h, &action);
     }
-    for (unsigned kind = 1; kind <= TELE_UI_ACT_TOGGLE_MENUBAR; kind++) {
+    for (unsigned kind = 1; kind <= TELE_UI_ACT_FOCUS_PEER; kind++) {
         assert(tele_host_ui_poll_action(host, &action) == 1);
         assert(action.kind == kind && action.flags == 3 && action.target_lo == 42 && action.code_num == 1234);
     }

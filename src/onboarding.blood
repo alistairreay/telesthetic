@@ -202,7 +202,7 @@ pub fn render_onboarding_summary(cfg: AppConfig, local_id: tele_proto.PeerId, di
     lines.push("Telesthetic  ·  ${cfg.device_name}  ·  ${plan.os}  ·  ${local_id.short_hex()}")
     lines.push("● 1 Desk  ● 2 Permissions  ● 3 Pair & Flow\n")
     lines.push(desk_map(displays))
-    lines.push("Auto-Position  ${toggle_text(cfg.auto_position_default)}    Menu bar  ${toggle_text(cfg.show_menubar_icon)}\n")
+    lines.push("Auto-Position  ${toggle_text(cfg.auto_position_default)}    Menu bar  ${toggle_text(cfg.show_menubar_icon)}    Role  ${cfg.role}\n")
     for p in plan.permissions {
         let badge = match p.state { .Granted => "✓", .Missing => "!", _ => "○" }
         lines.push("  $badge  ${padded(p.label, 22)}  ${padded(p.state.slug(), 11)}  ${p.detail}")
@@ -226,6 +226,7 @@ pub fn render_onboarding_summary(cfg: AppConfig, local_id: tele_proto.PeerId, di
 }
 
 pub struct SetupOptions {
+    pub role: Option<str> = .None
     pub home: Option<str> = .None
     pub name: Option<str> = .None
     pub auto_position: Option<bool> = .None
@@ -247,6 +248,17 @@ priv fn prompt_options(mut cfg: AppConfig, opts: SetupOptions) needs { std.sys.S
         let name = prompt_setup("Device Name [${cfg.device_name}]: ")?
         if !name.is_empty() { cfg.device_name = name.clone() }
     }
+    if opts.role.is_none() {
+        let tablet = local_arch_kind() == tele_proto.ARCH_ARMV7 && cfg.role == ROLE_BIDIRECTIONAL
+        let choice = if tablet { "2" } else { std.text.show(role_to_flag(cfg.role) + 1) }
+        loop {
+            let answer = prompt_setup("Device Role [1=Both, 2=Receive-only (tablet), 3=Control-only] [$choice]: ")?
+            let key = if answer.is_empty() { choice } else { answer }
+            let flag: u32 = match key { "1" => 0, "2" => 1, "3" => 2, _ => continue }
+            cfg.role = role_from_flag(flag) ?? ROLE_BIDIRECTIONAL
+            break
+        }
+    }
     if opts.auto_position.is_none() {
         let choices = if cfg.auto_position_default { "[Y/n]" } else { "[y/N]" }
         loop {
@@ -263,6 +275,10 @@ priv fn prompt_options(mut cfg: AppConfig, opts: SetupOptions) needs { std.sys.S
 pub fn run_setup_cli(opts: SetupOptions) -> Result<str, CoreError>
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, tele_host.HostFfi, tele_net.IrohFfi } {
     let .Ok(cfg) = try load_config(opts.home) else { return .Err(.Config) }
+    if opts.role is .Some(role) {
+        if !is_valid_role(role) { return .Err(.Config) }
+        cfg.role = role.clone()
+    }
     if opts.name is .Some(name) { cfg.device_name = name.clone() }
     if opts.auto_position is .Some(v) { cfg.auto_position_default = v }
     if opts.reset {
@@ -280,7 +296,7 @@ pub fn run_setup_cli(opts: SetupOptions) -> Result<str, CoreError>
         .Err(e) => return .Err(e),
     }
     let (id, ticket, ble) = info
-    let complete = cfg.setup_completed && opts.name.is_none() && opts.auto_position.is_none()
+    let complete = cfg.setup_completed && opts.role.is_none() && opts.name.is_none() && opts.auto_position.is_none()
     if !complete {
         if !opts.non_interactive && std.sys.Stdio.is_tty(0) {
             if (try prompt_options(mut cfg, opts)).is_err() { return .Err(.Config) }

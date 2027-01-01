@@ -46,13 +46,15 @@ The installer pins Blood 0.0.28. Intel Macs and native ARMv7 hosts need a compat
 - **macOS** — Allow Accessibility for input control, Screen Recording for window and display capture, Bluetooth for BLE and Local Network for LAN discovery. Microphone access is optional for ultrasonic ranging.
 - **Linux** — Run in the graphical user session with access to D-Bus and the Wayland or X11 socket. Grant access to the required evdev input devices and `/dev/uinput` for direct input. On Wayland, approve compositor or portal prompts for input and PipeWire capture.
 
+For a touch-only tablet, run `telesthetic setup --receive-only --non-interactive` to save the role, or start with `telesthetic daemon --receive-only`. Receive-only keeps incoming control, sharing and spatial positioning enabled while disabling outbound edge crossings. Control-only declines incoming KVM. The default is bidirectional.
+
 ### Pair two devices
 
 1. Start `telesthetic daemon` on both devices with LAN or BLE discovery enabled.
-2. In a second terminal, run `telesthetic pair` on the initiating device.
+2. Run `telesthetic pair-wait` on the tablet, then `telesthetic pair TICKET` on the other device using the tablet’s `telesthetic ticket` output.
 3. Compare the six-digit short authentication string (SAS) on both screens. If the codes differ, cancel pairing.
-4. If they match, confirm in the receiving device’s popover or run `telesthetic accept <code>` with all six digits, including any leading zeros.
-5. Arrange the display edges manually or enable spatial auto-positioning.
+4. If they match, press Enter at the prompt and confirm on the other device. For an existing request, run `telesthetic accept` and press Enter. Use `n` to cancel.
+5. Jump to the tablet with `telesthetic focus "My Tablet"` and return with `telesthetic focus local` or Escape.
 
 ## CLI reference
 
@@ -62,8 +64,14 @@ The installer pins Blood 0.0.28. Intel Macs and native ARMv7 hosts need a compat
 | `telesthetic doctor` | Check host capabilities and permissions |
 | `telesthetic daemon` | Start the desktop agent |
 | `telesthetic daemon --headless --once --no-ble` | Run one headless cycle with Bluetooth disabled |
-| `telesthetic pair` | Begin nearby pairing |
-| `telesthetic accept <code>` | Confirm the matching six-digit code |
+| `telesthetic role [ROLE]` | Read or save `bidirectional`, `receive-only` or `control-only`, even offline. Setup and daemon also accept `--role ROLE`. |
+| `telesthetic focus PEER` | Focus a trusted online device by name, full ID or unique ID prefix. Use `local` to return. |
+| `telesthetic pair TICKET` | Begin pairing |
+| `telesthetic accept [CODE] [--yes]` | Confirm by prompt or six digits, including leading zeros |
+| `telesthetic pair-wait [--timeout SECS] [--yes]` | Wait 1–3600 seconds (default 60) for a request, then confirm |
+| `telesthetic pair-cancel` | Cancel pending pairing |
+
+`--yes` (or `-y`) skips the verification prompt. With `pair-wait`, it accepts the first request automatically.
 
 ## Build, packaging and tests
 
@@ -81,7 +89,7 @@ Blood writes to `.build/stage/`. The final executable is `.build/telesthetic`. B
 
 For universal builds install both Rust targets with `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The host slice builds last. The script combines both with lipo and validates the staged bundle’s Info.plist before replacing `.build/Telesthetic.app`.
 
-Set `VERSION` and `BUILD_VERSION` to override `0.1.0` and `1`. Set `TELESTHETIC_CODESIGN_ID` to sign with a local identity and enable the hardened runtime. An unset identity or `--unsigned` selects ad-hoc signing. The script verifies the signature. The plist declares macOS 13.0, while the bridge helper defaults to a 14.0 deployment target. Check the linked binary before distributing for macOS 13.
+Set `VERSION` and `BUILD_VERSION` to override `0.1.1` and `1`. Set `TELESTHETIC_CODESIGN_ID` to sign with a local identity and enable the hardened runtime. An unset identity or `--unsigned` selects ad-hoc signing. The script verifies the signature. The plist declares macOS 13.0, while the bridge helper defaults to a 14.0 deployment target. Check the linked binary before distributing for macOS 13.
 
 For login startup, copy the app to `/Applications/Telesthetic.app` and the [LaunchAgent](packaging/macos/io.telesthetic.agent.plist) to `~/Library/LaunchAgents/`. Log in again or run `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.telesthetic.agent.plist"`.
 

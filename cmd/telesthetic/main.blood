@@ -5,12 +5,16 @@ priv fn help_text() -> str {
         "Telesthetic — shared desktops",
         "Usage: telesthetic [command] [--home DIR]",
         "",
-        "  daemon [--headless] [--no-menubar|--no-tray] [--no-ble] [--no-relay] [--port N] [--name NAME] [--once] [--skip-setup]",
-        "  setup [--name NAME] [--auto-position on|off] [--non-interactive] [--reset]",
+        "  daemon [--role ROLE|--receive-only] [--headless] [--no-menubar|--no-tray] [--no-ble] [--no-relay] [--port N] [--name NAME] [--once] [--skip-setup]",
+        "  setup [--role ROLE|--receive-only] [--name NAME] [--auto-position on|off] [--non-interactive] [--reset]",
         "  status [--json]",
         "  ticket",
         "  pair TICKET [--name NAME]",
-        "  accept CODE",
+        "  accept [CODE] [--yes|-y]",
+        "  pair-wait [--timeout SECS] [--yes|-y]",
+        "  pair-cancel",
+        "  role [bidirectional|receive-only|control-only]",
+        "  focus <peer-or-name|local>",
         "  revoke PEER-HEX",
         "  layout show",
         "  layout snap PEER left|right|top|bottom [OFFSET]",
@@ -67,7 +71,10 @@ priv fn valid_shape(words: Vec<str>) -> bool {
     let n = words.len()
     match words[0] {
         "daemon" | "setup" | "doctor" | "status" | "ticket" => n == 1,
-        "pair" | "accept" | "revoke" | "away" | "menubar" => n == 2,
+        "pair-wait" | "pair-cancel" => n == 1,
+        "role" | "accept" => n == 1 || n == 2,
+        "focus" => n >= 2,
+        "pair" | "revoke" | "away" | "menubar" => n == 2,
         "auto-position" => n == 3,
         "display" => n == 3 && (words[1] == "open" || words[1] == "close"),
         "layout" => (n == 2 && words[1] == "show") || ((n == 4 || n == 5) && words[1] == "snap"),
@@ -89,6 +96,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
     let port: Option<u16> = .None
     let size: Option<str> = .None
     let setup = tele_core.SetupOptions {}
+    let assume_yes = false
+    let timeout: Option<u64> = .None
     let skip_setup = false
     let once = false
     let headless = false
@@ -101,13 +110,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
     while i < args.len() {
         let arg = args[i]
         i += 1
-        if arg == "--home" || arg == "--virtual" || arg == "--name" || arg == "--port" || arg == "--auto-position" {
+        if arg == "--role" || arg == "--timeout" || arg == "--home" || arg == "--virtual" || arg == "--name" || arg == "--port" || arg == "--auto-position" {
             if i == args.len() || args[i].starts_with("--") || args[i].trim().is_empty() {
                 return error("missing value for $arg")
             }
             let value = args[i]
             i += 1
             if arg == "--home" && verb != "doctor" && home.is_none() { home = .Some(value.clone()) }
+            else if arg == "--role" && (verb == "daemon" || verb == "setup") {
+                if setup.role.is_some() { return error("duplicate role option") }
+                if !tele_core.is_valid_role(value) { return error("expected bidirectional, receive-only or control-only") }
+                setup.role = .Some(value.clone())
+            } else if arg == "--timeout" && verb == "pair-wait" && timeout.is_none() {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let seconds = parsed ?? 0
+                if !digits(value) || seconds < 1 || seconds > 3600 { return error("timeout must be 1–3600 seconds") }
+                timeout = .Some(seconds)
+            }
             else if arg == "--name" && name.is_none() && (verb == "daemon" || verb == "pair" || verb == "setup") {
                 name = .Some(value.clone())
             } else if arg == "--auto-position" && verb == "setup" && setup.auto_position.is_none() {
@@ -124,6 +143,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
                 if size.is_none() { return error("expected --virtual WxH (1–8192 per side)") }
             } else { return error("unexpected $arg for $verb") }
         } else if arg == "--json" && (verb == "status" || verb == "doctor") { json = true }
+        else if arg == "--receive-only" && (verb == "daemon" || verb == "setup") {
+            if setup.role.is_some() { return error("duplicate role option") }
+            setup.role = .Some(tele_core.ROLE_RECEIVE_ONLY)
+        } else if (arg == "--yes" || arg == "-y") && (verb == "accept" || verb == "pair-wait") { assume_yes = true }
         else if arg == "--reset" && verb == "setup" && !setup.reset { setup.reset = true }
         else if arg == "--non-interactive" && verb == "setup" && !setup.non_interactive { setup.non_interactive = true }
         else if arg == "--skip-setup" && verb == "daemon" && !skip_setup { skip_setup = true }
@@ -136,7 +159,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         else if arg.starts_with("-") && !(verb == "layout" && words.len() == 4 && digits(arg[1..arg.len()])) {
             return error("unexpected option $arg")
         } else {
-            if arg.trim().is_empty() || arg.contains(" ") { return error("expected a single argument or peer ID") }
+            if arg.trim().is_empty() || (verb != "focus" && arg.contains(" ")) { return error("expected a single argument or peer ID") }
             words.push(arg.clone())
         }
     }
@@ -153,6 +176,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
             cfg.setup_completed = true
             if (try tele_core.save_config(cfg)).is_err() { return error("cannot save config.json") }
         }
+        if setup.role is .Some(role) { cfg.role = role.clone() }
         if name is .Some(s) { cfg.device_name = s.clone() }
         if port is .Some(n) { cfg.udp_port = n }
         if headless { cfg.headless = true }
@@ -167,6 +191,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         let status = tele_core.status_cli(dir, json)
         if status.starts_with("{\"error\"") { return error(status) }
         return output(status)
+    }
+    if verb == "pair-wait" || (verb == "accept" && words.len() == 1) {
+        let result = if verb == "pair-wait" { tele_core.pair_wait_cli(dir, timeout ?? 60, assume_yes) }
+            else { tele_core.accept_pending_cli(dir, assume_yes) }
+        return match result { .Ok(s) => output(s), .Err(e) => error(e) }
     }
     if verb == "accept" && (words[1].len() != 6 || !digits(words[1])) { return error("expected six digits") }
     if verb == "menubar" && words[1] != "on" && words[1] != "off" { return error("menubar expects on or off") }
@@ -185,6 +214,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         }
     }
     let reply = tele_core.command_cli(dir, std.text.join(words, " "))
+    if verb == "focus" && reply.starts_with("focused ") { return output(reply) }
+    if verb == "role" && tele_core.is_valid_role(reply) { return output(reply) }
     if reply == "ok" || reply.starts_with("{") || (verb == "pair" && reply.len() == 64) { return output(reply) }
     error("$verb failed: $reply")
 }

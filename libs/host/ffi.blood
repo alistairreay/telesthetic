@@ -52,6 +52,8 @@ pub const TELE_UI_ACT_RENAME_DEVICE: u32 = 13
 pub const TELE_UI_ACT_PAIR_TICKET: u32 = 14
 pub const TELE_UI_ACT_CLOSE_DISPLAY: u32 = 15
 pub const TELE_UI_ACT_TOGGLE_MENUBAR: u32 = 16
+pub const TELE_UI_ACT_SWITCH_ROLE: u32 = 17
+pub const TELE_UI_ACT_FOCUS_PEER: u32 = 18
 
 @repr(C) @derive(Copy, Eq)
 pub struct TeleHostClock {
