@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (arm64 + x86_64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (arm64 + x86_64)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install Blood v0.0.28
+        run: ./scripts/install-toolchain.sh
+      - name: Build Iroh + BLE bridge (arm64 + x86_64)
+        run: |
+          ./scripts/build-iroh-bridge.sh macos-arm64
+          ./scripts/build-iroh-bridge.sh macos-x86_64
+      - name: Run full test suite
+        run: ./scripts/test.sh
+      - name: Build Universal Telesthetic.app
+        run: ./scripts/build.sh --release --arch universal --bundle --unsigned
+
+  linux:
+    name: Linux (x86_64 + armv7 NEON)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages and ARMv7 cross toolchain
+        run: |
+          sudo dpkg --add-architecture armhf
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo sed -i 's/^Architectures:.*/Architectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+            if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
+              sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            fi
+          fi
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-armhf.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: armhf
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config libdbus-1-dev \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross libdbus-1-dev:armhf qemu-user
+          GCC_CROSS_DIR="$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")"
+          cat <<EOF | sudo tee /usr/local/bin/armv7-plain-clang >/dev/null
+          #!/usr/bin/env bash
+          exec clang --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
+            -B${GCC_CROSS_DIR} \\
+            -B/usr/arm-linux-gnueabihf/lib \\
+            -B/usr/lib/arm-linux-gnueabihf \\
+            -L${GCC_CROSS_DIR} \\
+            -L/usr/arm-linux-gnueabihf/lib \\
+            -L/usr/lib/arm-linux-gnueabihf \\
+            -isystem /usr/arm-linux-gnueabihf/include \\
+            -fuse-ld=lld "\$@"
+          EOF
+          sudo chmod 0755 /usr/local/bin/armv7-plain-clang
+      - name: Install Rust toolchain (x86_64 + armv7)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+      - name: Install Blood v0.0.28 (x86_64 + armv7 NEON)
+        run: |
+          ./scripts/install-toolchain.sh
+          ./scripts/install-toolchain.sh linux-armv7-neon
+      - name: Build Iroh + BLE bridge (linux-x86_64)
+        run: ./scripts/build-iroh-bridge.sh linux-x86_64
+      - name: Run full Linux x86_64 test suite
+        run: CC=clang ./scripts/test.sh
+      - name: Build Linux x86_64 release binary
+        run: ./scripts/build.sh --release --arch linux-x86_64 --no-bundle
+      - name: Build Iroh + BLE bridge (linux-armv7-neon)
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+        run: ./scripts/build-iroh-bridge.sh linux-armv7-neon
+      - name: Build & qemu-arm smoke test Linux armv7 NEON
+        env:
+          BLOOD_CC: /usr/local/bin/armv7-plain-clang
+        run: |
+          ./scripts/build.sh --release --arch linux-armv7-neon --no-bundle
+          arm-linux-gnueabihf-readelf -A .build/stage/telesthetic-linux-armv7-neon | grep -q 'NEONv1'
+          qemu-arm -cpu cortex-a9 -L / .build/stage/telesthetic-linux-armv7-neon --version
+          qemu-arm -cpu cortex-a9 -L / .build/stage/telesthetic-linux-armv7-neon --help

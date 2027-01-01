@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Universal arm64 + x86_64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain (arm64 + x86_64)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install Blood v0.0.28
+        run: ./scripts/install-toolchain.sh
+      - name: Build Iroh + BLE bridges
+        run: |
+          ./scripts/build-iroh-bridge.sh macos-arm64
+          ./scripts/build-iroh-bridge.sh macos-x86_64
+      - name: Run macOS verification suite
+        run: ./scripts/test.sh
+      - name: Build Universal Telesthetic.app and package archives
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          ./scripts/build.sh --release --arch universal --bundle --unsigned
+          ./scripts/package-release.sh "${{ steps.ver.outputs.tag }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  build-linux:
+    name: Build Linux (x86_64 + armv7 NEON)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Install system packages and ARMv7 cross toolchain
+        run: |
+          sudo dpkg --add-architecture armhf
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo sed -i 's/^Architectures:.*/Architectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+            if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
+              sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            fi
+          fi
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-armhf.sources >/dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: armhf
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config libdbus-1-dev \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            libc6-dev-armhf-cross libdbus-1-dev:armhf qemu-user
+          GCC_CROSS_DIR="$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")"
+          cat <<EOF | sudo tee /usr/local/bin/armv7-plain-clang >/dev/null
+          #!/usr/bin/env bash
+          exec clang --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
+            -B${GCC_CROSS_DIR} \\
+            -B/usr/arm-linux-gnueabihf/lib \\
+            -B/usr/lib/arm-linux-gnueabihf \\
+            -L${GCC_CROSS_DIR} \\
+            -L/usr/arm-linux-gnueabihf/lib \\
+            -L/usr/lib/arm-linux-gnueabihf \\
+            -isystem /usr/arm-linux-gnueabihf/include \\
+            -fuse-ld=lld "\$@"
+          EOF
+          sudo chmod 0755 /usr/local/bin/armv7-plain-clang
+      - name: Install Rust toolchain (x86_64 + armv7)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add x86_64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+      - name: Install Blood v0.0.28 (x86_64 + armv7 NEON)
+        run: |
+          ./scripts/install-toolchain.sh
+          ./scripts/install-toolchain.sh linux-armv7-neon
+      - name: Build & test Linux x86_64
+        run: |
+          ./scripts/build-iroh-bridge.sh linux-x86_64
+          CC=clang ./scripts/test.sh
+          ./scripts/build.sh --release --arch linux-x86_64 --no-bundle
+          cp .build/stage/telesthetic-linux-x86_64 .build/telesthetic-linux-x86_64
+      - name: Build & qemu-arm verify Linux armv7 NEON
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
+          BLOOD_CC: /usr/local/bin/armv7-plain-clang
+        run: |
+          ./scripts/build-iroh-bridge.sh linux-armv7-neon
+          ./scripts/build.sh --release --arch linux-armv7-neon --no-bundle
+          cp .build/stage/telesthetic-linux-armv7-neon .build/telesthetic-linux-armv7-neon
+          arm-linux-gnueabihf-readelf -A .build/telesthetic-linux-armv7-neon | grep -q 'NEONv1'
+          qemu-arm -cpu cortex-a9 -L / .build/telesthetic-linux-armv7-neon --version
+      - name: Package Linux archives
+        run: ./scripts/package-release.sh "${{ steps.ver.outputs.tag }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          LC_ALL=C ls -1 *.zip *.tar.gz | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "Telesthetic $TAG" \
+              --generate-notes
+          fi
