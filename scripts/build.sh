@@ -67,7 +67,7 @@ build_slice() {
 
 make_bundle() {
   local app=.build/Telesthetic.app staged_app=.build/stage/Telesthetic.app identity=-
-  local version=${VERSION:-0.1.6} build_version=${BUILD_VERSION:-6}
+  local version=${VERSION:-0.1.7} build_version=${BUILD_VERSION:-7}
   if [[ ! $version =~ ^[0-9]+(\.[0-9]+){0,2}$ || ! $build_version =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     echo 'VERSION and BUILD_VERSION must contain one to three numeric components' >&2
     return 1
@@ -83,7 +83,7 @@ make_bundle() {
   mv "$staged_app" "$app"
   if [[ $unsigned == no ]]; then identity=${TELESTHETIC_CODESIGN_ID:--}; fi
   local signing=(--force --deep --sign "$identity")
-  if [[ $identity != - ]]; then signing+=(--options runtime); fi
+  if [[ $identity != - ]]; then signing+=(--options runtime --entitlements packaging/macos/entitlements.plist); fi
   codesign "${signing[@]}" "$app"
   codesign --verify --deep --strict "$app"
   echo "Assembled $app"

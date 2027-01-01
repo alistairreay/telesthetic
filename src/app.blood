@@ -10,6 +10,7 @@ pub linear struct LiveDaemon {
     priv last_stats: u64 = 0
     priv last_displays: u64 = 0
     priv last_ctl: u64 = 0
+    priv last_ui_pump: u64 = 0
     priv last_sensor: u64 = 0
     priv last_clip: u64 = 0
     priv last_drag: u64 = 0
@@ -387,20 +388,24 @@ priv fn LiveDaemon.flush(mut d: LiveDaemon)
 }
 
 priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.HostFfi, std.sys.Random } {
-    d.poll_bt(now)
-    if (try d.host.ui_pump(0)).is_err() { d.coord.dirty = true }
-    for _ in 0..32 {
-        let .Ok(.Some(a)) = try d.host.ui_poll_action() else { break }
-        if a.kind == tele_host.TELE_UI_ACT_PAIR_START && d.coord.pending.is_none() {
-            let .Ok(bytes) = try std.sys.Random.bytes(8) else { continue }
-            d.coord.nonce = std.bytes.load_u64_le(bytes, 0)
+    if d.poll_bt(now) { d.last_motion = now }
+    let ui_period: u64 = if d.coord.owner == .Local && now.saturating_sub(d.last_motion) >= 1000000 { 50000 } else { 33000 }
+    if d.coord.config.headless || d.last_ui_pump == 0 || now.saturating_sub(d.last_ui_pump) >= ui_period {
+        d.last_ui_pump = now
+        if (try d.host.ui_pump(0)).is_err() { d.coord.dirty = true }
+        for _ in 0..32 {
+            let .Ok(.Some(a)) = try d.host.ui_poll_action() else { break }
+            if a.kind == tele_host.TELE_UI_ACT_PAIR_START && d.coord.pending.is_none() {
+                let .Ok(bytes) = try std.sys.Random.bytes(8) else { continue }
+                d.coord.nonce = std.bytes.load_u64_le(bytes, 0)
+            }
+            if a.kind == tele_host.TELE_UI_ACT_OPEN_PRIVACY { d.coord.host_caps = d.host.capabilities() }
+            d.coord.on_ui_action(a, now)
         }
-        if a.kind == tele_host.TELE_UI_ACT_OPEN_PRIVACY { d.coord.host_caps = d.host.capabilities() }
-        d.coord.on_ui_action(a, now)
-    }
-    for _ in 0..32 {
-        let .Ok(.Some((meta, text))) = try d.host.ui_poll_text() else { break }
-        d.coord.on_ui_text_action(meta, text, now)
+        for _ in 0..32 {
+            let .Ok(.Some((meta, text))) = try d.host.ui_poll_text() else { break }
+            d.coord.on_ui_text_action(meta, text, now)
+        }
     }
     if d.input_buf.is_empty() {
         d.input_buf = Vec.filled<tele_host.TeleHostInputEvent>(128, tele_host.TeleHostInputEvent {})
@@ -416,7 +421,8 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
                 if ev.value != 0 { d.mouse_buttons = d.mouse_buttons | bit }
                 else { d.mouse_buttons = d.mouse_buttons & (4294967295u32 ^ bit) }
             }
-            if ev.kind == tele_host.TELE_IN_POINTER_MOTION { d.last_motion = now }
+            if ev.kind == tele_host.TELE_IN_POINTER_MOTION || ev.kind == tele_host.TELE_IN_SCROLL ||
+                ev.kind == tele_host.TELE_IN_KEY || ev.kind == tele_host.TELE_IN_BUTTON { d.last_motion = now }
             // Coalesce consecutive relative motion events while controlling a remote peer.
             if ev.kind == tele_host.TELE_IN_POINTER_MOTION && ev.target_id == 0 && d.coord.owner is .RemoteControlling { .. } {
                 while i + 1 < n {
@@ -468,7 +474,8 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
             }
         }
     } else { d.samples = [] }
-    if d.coord.config.clipboard_enabled && now.saturating_sub(d.last_clip) >= 250000 &&
+    let clip_period: u64 = if now.saturating_sub(d.last_motion) >= 2000000 { 1000000 } else { 250000 }
+    if d.coord.config.clipboard_enabled && now.saturating_sub(d.last_clip) >= clip_period &&
         now.saturating_sub(d.last_motion) >= 100000 {
         d.last_clip = now
         if (try d.host.read_clock()) is .Ok(clock) {
@@ -480,15 +487,15 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
             }
         }
     }
-    let ids = d.coord.captures.keys_view().to_vec()
-    for sid in ids {
-        let .Some(handle) = d.coord.captures.lookup(sid) else { continue }
-        if d.frame.is_empty() { d.frame = Vec.filled<u8>(16777216, 0) }
-        if (try d.host.stream_poll_encoded(handle, mut d.frame)) is .Ok(.Some(frame)) {
-            d.coord.on_frame(sid, frame.meta, d.frame[..frame.bytes_written.to_u64()], now)
+    if d.coord.captures.len() > 0 {
+        for sid in d.coord.captures.keys_view().to_vec() {
+            let .Some(handle) = d.coord.captures.lookup(sid) else { continue }
+            if d.frame.is_empty() { d.frame = Vec.filled<u8>(16777216, 0) }
+            if (try d.host.stream_poll_encoded(handle, mut d.frame)) is .Ok(.Some(frame)) {
+                d.coord.on_frame(sid, frame.meta, d.frame[..frame.bytes_written.to_u64()], now)
+            }
         }
-    }
-    if ids.len() == 0 { d.frame = [] }
+    } else if !d.frame.is_empty() { d.frame = [] }
 }
 
 priv fn LiveDaemon.refresh_ticket(mut d: LiveDaemon) -> str needs { tele_net.IrohFfi } {
@@ -512,7 +519,7 @@ priv fn LiveDaemon.stats(mut d: LiveDaemon, now: u64) needs { tele_net.IrohFfi, 
             d.coord.dirty = true
         }
     }
-    if !d.coord.config.headless && d.coord.owner == .Local && now.saturating_sub(d.last_displays) >= 2000000 {
+    if !d.coord.config.headless && d.coord.owner == .Local && now.saturating_sub(d.last_displays) >= 10000000 {
         d.last_displays = now
         let rects = detected_displays(d.host)
         if rects.len() > 0 { let _ = d.coord.update_local_displays(move rects) }
@@ -522,7 +529,7 @@ priv fn LiveDaemon.stats(mut d: LiveDaemon, now: u64) needs { tele_net.IrohFfi, 
     for p in d.coord.trust.peers_view() {
         if (try d.endpoint.peer_stats(p.peer_id)) is .Ok(stats) {
             let h = d.coord.paths.update(stats, now)
-            sig = (sig ^ h.path_mask.to_u64() ^ (h.quality_score.to_u64() << 8) ^ ((h.rtt_us / 1000).to_u64() << 16)) * 1099511628211
+            sig = (sig ^ h.path_mask.to_u64() ^ ((h.quality_score / 5).to_u64() << 8) ^ ((h.rtt_us / 25000).to_u64() << 16)) * 1099511628211
             if stats.ble_rssi_dbm < 0 && stats.ble_rssi_dbm > -127 {
                 d.coord.on_ble(p.peer_id, stats.ble_rssi_dbm, now)
             }
@@ -554,40 +561,35 @@ priv fn LiveDaemon.drain_net(mut d: LiveDaemon, first_timeout_ms: u32)
         if event is .StreamData { .. } && d.coord.pending.is_none() {
             if (try std.sys.Random.bytes(8)) is .Ok(bytes) { d.coord.nonce = std.bytes.load_u64_le(bytes, 0) }
         }
-        d.coord.on_net_event(event, std.sys.Clock.now() / 1000)
+        let ts = std.sys.Clock.now() / 1000
+        if event is .Datagram { .. } { d.last_motion = ts }
+        d.coord.on_net_event(event, ts)
     }
 }
 
 pub fn LiveDaemon.step(mut d: LiveDaemon, timeout_ms: u32) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
     if d.coord.owner is .RemoteControlling { .. } {
-        d.drain_net(0)
-        let now0 = std.sys.Clock.now() / 1000
-        d.poll_host(now0)
-        d.flush()
-        d.drain_net(timeout_ms)
+        d.drain_net(0); d.poll_host(std.sys.Clock.now() / 1000); d.flush(); d.drain_net(timeout_ms)
     } else {
-        d.drain_net(timeout_ms)
-        d.poll_host(std.sys.Clock.now() / 1000)
+        d.drain_net(timeout_ms); d.poll_host(std.sys.Clock.now() / 1000)
     }
     let now = std.sys.Clock.now() / 1000
-    if now.saturating_sub(d.last_stats) >= 1000000 { d.stats(now) }
-    if now.saturating_sub(d.last_ctl) >= 25000 {
-        d.last_ctl = now
-        d.poll_ctl(now)
-    }
-    d.coord.tick(now)
-    d.flush()
+    let stats_p: u64 = if d.coord.owner == .Local && d.coord.pending.is_none() { 3000000 } else { 1000000 }
+    if now.saturating_sub(d.last_stats) >= stats_p { d.stats(now) }
+    let ctl_p: u64 = if d.coord.pending.is_some() { 25000 } else { 250000 }
+    if now.saturating_sub(d.last_ctl) >= ctl_p { d.last_ctl = now; d.poll_ctl(now) }
+    d.coord.tick(now); d.flush()
     !d.coord.quit
 }
 
 pub fn LiveDaemon.run_until_quit(mut d: LiveDaemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
     while !d.coord.quit {
-        let idle = d.coord.config.role == "receive-only" || (std.sys.Clock.now() / 1000).saturating_sub(d.last_motion) >= 500000
+        let since = (std.sys.Clock.now() / 1000).saturating_sub(d.last_motion)
         let wait: u32 = match d.coord.owner {
-            .Local => if d.coord.has_online_peer() && !idle { 2 } else { 16 },
-            .RemoteControlling { .. } => 1,
-            .ReceivingRemote { .. } => 2,
+            .Local => if d.coord.config.role == "receive-only" { 150 } else if d.coord.has_online_peer() && since < 500000 { 4 } else if since < 3000000 { 33 } else { 66 },
+            .RemoteControlling { .. } => if since < 150000 { 3 } else { 10 },
+            .ReceivingRemote { .. } => if since < 200000 { 4 } else { 16 },
         }
         if !d.step(wait) { break }
     }
@@ -597,23 +599,17 @@ pub fn LiveDaemon.shutdown(move d: LiveDaemon)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
     d.coord.reclaim(true)
     let now = std.sys.Clock.now() / 1000
-    while d.coord.streams.len() > 0 {
-        let sid = d.coord.streams[0].sid
-        d.coord.stop(sid, now, true)
-    }
+    while d.coord.streams.len() > 0 { d.coord.stop(d.coord.streams[0].sid, now, true) }
     d.coord.host_ops.push(.ReleaseAllInput)
     d.coord.host_ops.push(.CaptureInput { active: false, mask: 0 })
     d.flush()
     let LiveDaemon { host, endpoint, .. } = move d
-    host.close_quiet()
-    endpoint.close_quiet()
+    host.close_quiet(); endpoint.close_quiet()
 }
 
 priv fn number(s: str) -> Option<i32> {
-    let parsed: Option<i64> = try std.num.parse_i64(s)
-    let .Some(n) = parsed else { return .None }
-    if n < -2147483648 || n > 2147483647 { return .None }
-    .Some(n.to_i32())
+    let .Some(n) = (try std.num.parse_i64(s)).ok() else { return .None }
+    if n < -2147483648 || n > 2147483647 { .None } else { .Some(n.to_i32()) }
 }
 
 priv fn success(ok: bool) -> str { if ok { "ok" } else { "error" } }

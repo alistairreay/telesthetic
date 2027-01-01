@@ -734,13 +734,15 @@ int32_t tele_host_ui_pump(uint32_t handle, uint32_t timeout) {
         tele_mac_main(^{
             @autoreleasepool {
                 uint64_t end = tele_mac_now_us() + timeout * 1000ULL;
+                unsigned dispatched = 0;
                 for (unsigned i = 0; i < 64; ++i) {
                     NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast inMode:NSDefaultRunLoopMode dequeue:YES];
                     if (!ev) break;
                     [NSApp sendEvent:ev];
+                    ++dispatched;
                     if (timeout && tele_mac_now_us() >= end) break;
                 }
-                [NSApp updateWindows];
+                if (dispatched) [NSApp updateWindows];
             }
         });
     return TELE_HOST_OK;
