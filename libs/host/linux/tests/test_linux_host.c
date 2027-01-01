@@ -633,6 +633,29 @@ static void non_headless_probe(void) {
     puts("PASS desktop probe with missing and bogus display settings");
 }
 
+static void bt_kvm(uint32_t host) {
+    TeleHostBtLocalInfo info = {0};
+    OK(tele_host_bt_local_info(host, &info));
+    CHECK(!info.powered);
+    BAD(tele_host_bt_local_info(host, NULL));
+    uint8_t pid[32] = {0x42}, addr[6] = {0x80, 0xa9, 0x97, 0x33, 0x90, 0x60}, zero[6] = {0}, fr[20] = {0xb2};
+    TeleHostBtPeerConfig cfg = {.l2cap_psm = TELE_BT_KVM_PSM_DEFAULT, .enable_l2cap = 1, .enable_ble_gatt = 1};
+    memcpy(cfg.bt_addr, addr, 6);
+    BAD(tele_host_bt_set_peer(host, pid, 31, &cfg));
+    OK(tele_host_bt_set_peer(host, pid, 32, &cfg));
+    BAD(tele_host_bt_request_pair(host, pid, 32, zero, 6, 30));
+    OK(tele_host_bt_request_pair(host, pid, 32, addr, 6, 30));
+    BAD(tele_host_bt_send_frame(host, pid, 32, fr, 19));
+    CHECK(tele_host_bt_send_frame(host, pid, 32, fr, 20) == TELE_BT_LANE_NONE);
+    TeleHostBtFrame out[4];
+    CHECK(tele_host_bt_poll_frame(host, out, 4) == 0);
+    TeleHostBtPeerStats st = {0};
+    OK(tele_host_bt_peer_stats(host, pid, 32, &st));
+    CHECK(st.active_lane == TELE_BT_LANE_NONE && st.pairing_state == TELE_BT_PAIR_IN_PROGRESS);
+    OK(tele_host_bt_disconnect_peer(host, pid, 32));
+    puts("PASS BT KVM ABI validation and lifecycle");
+}
+
 int main(void) {
     non_headless_probe();
     uint32_t host = tele_host_init(1);
@@ -652,6 +675,7 @@ int main(void) {
     ui(host);
     text_actions(host);
     tray(host);
+    bt_kvm(host);
     OK(tele_host_shutdown(host));
     CHECK(!tele_linux_ui_onboarding_state(host, NULL, NULL, NULL, 0));
     BAD(tele_host_shutdown(host));

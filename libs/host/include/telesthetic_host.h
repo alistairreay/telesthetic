@@ -91,6 +91,24 @@ extern "C" {
 #define TELE_UI_ACT_TOGGLE_MENUBAR 16u
 #define TELE_UI_ACT_SWITCH_ROLE   17u
 #define TELE_UI_ACT_FOCUS_PEER    18u
+#define TELE_UI_ACT_BT_PAIR       19u
+
+/* Direct Bluetooth KVM transport constants (Option 1 Classic L2CAP + Option 2 20B BLE GATT) */
+#define TELE_BT_KVM_PSM_DEFAULT    0x1001u
+#define TELE_BT_LANE_NONE          0u
+#define TELE_BT_LANE_BLE_GATT      1u
+#define TELE_BT_LANE_L2CAP         2u
+
+#define TELE_BT_CAP_L2CAP_CLIENT   (1u << 0)
+#define TELE_BT_CAP_L2CAP_SERVER   (1u << 1)
+#define TELE_BT_CAP_BLE_CENTRAL    (1u << 2)
+#define TELE_BT_CAP_BLE_PERIPHERAL (1u << 3)
+#define TELE_BT_CAP_SSP_PAIR       (1u << 4)
+
+#define TELE_BT_PAIR_IDLE          0u
+#define TELE_BT_PAIR_IN_PROGRESS   1u
+#define TELE_BT_PAIR_PAIRED        2u
+#define TELE_BT_PAIR_FAILED        3u
 
 typedef struct TeleHostClock {
     uint64_t monotonic_us;
@@ -184,6 +202,50 @@ typedef struct TeleHostUiAction {
     uint32_t _pad;
 } TeleHostUiAction;
 
+typedef struct TeleHostBtLocalInfo {
+    uint8_t bt_addr[6];       /* Local BR/EDR BD_ADDR (MSB first) */
+    uint16_t l2cap_psm;       /* Listening Classic L2CAP PSM (0 if client-only) */
+    uint8_t ble_token[8];     /* 8-byte per-boot BLE GATT service token */
+    uint8_t caps;             /* TELE_BT_CAP_* */
+    uint8_t powered;          /* 1 if Bluetooth adapter powered on */
+    uint8_t authorized;       /* 1 if OS Bluetooth permission granted */
+    uint8_t pairing_window;   /* 1 if BlueZ scoped Pairable window active */
+    uint8_t _pad[4];
+} TeleHostBtLocalInfo;
+
+typedef struct TeleHostBtPeerConfig {
+    uint8_t bt_addr[6];       /* Remote BR/EDR BD_ADDR (zero if unknown) */
+    uint16_t l2cap_psm;       /* Remote Classic L2CAP PSM */
+    uint8_t ble_token[8];     /* Remote 8-byte BLE GATT advertisement token */
+    uint8_t caps;             /* Remote TELE_BT_CAP_* */
+    uint8_t enable_l2cap;     /* 1 to maintain Classic BT L2CAP link */
+    uint8_t enable_ble_gatt;  /* 1 to maintain 20-byte BLE GATT WWR link */
+    uint8_t _pad[5];
+} TeleHostBtPeerConfig;
+
+typedef struct TeleHostBtFrame {
+    uint8_t data[20];         /* Exact 20-byte compact authenticated KVM frame */
+    uint8_t len;              /* 20 */
+    uint8_t lane;             /* TELE_BT_LANE_BLE_GATT or TELE_BT_LANE_L2CAP */
+    uint8_t _pad[2];
+    uint32_t peer_lo;         /* Optional peer hint (low 32 bits), 0 if unknown */
+    uint32_t peer_hi;         /* Optional peer hint (high 32 bits), 0 if unknown */
+    uint64_t timestamp_us;    /* Local monotonic receive timestamp */
+} TeleHostBtFrame;
+
+typedef struct TeleHostBtPeerStats {
+    uint8_t active_lane;      /* TELE_BT_LANE_* */
+    uint8_t l2cap_connected;  /* 0/1 */
+    uint8_t ble_connected;    /* 0/1 */
+    uint8_t classic_paired;   /* 0/1 (OS-level BR/EDR bonded) */
+    uint8_t pairing_state;    /* TELE_BT_PAIR_* */
+    uint8_t _pad[3];
+    uint32_t tx_frames;
+    uint32_t rx_frames;
+    uint32_t tx_drops;
+    int32_t rssi_dbm;         /* -127 if unavailable */
+} TeleHostBtPeerStats;
+
 /* --- Lifecycle & capabilities --- */
 uint32_t tele_host_init(uint8_t headless);
 int32_t  tele_host_shutdown(uint32_t host);
@@ -233,6 +295,15 @@ int32_t  tele_host_ui_show_edge_glow(uint32_t host, uint32_t edge_mask, float in
 int32_t  tele_host_ui_poll_action(uint32_t host, TeleHostUiAction *out_action);
 int32_t  tele_host_ui_poll_text(uint32_t host, TeleHostUiAction *out_meta, uint8_t *out_utf8, size_t out_cap);
 int32_t  tele_host_ui_pump(uint32_t host, uint32_t timeout_ms);
+
+/* --- Direct Hybrid Bluetooth KVM (Classic BT L2CAP + 20-byte BLE GATT WWR) --- */
+int32_t  tele_host_bt_local_info(uint32_t host, TeleHostBtLocalInfo *out_info);
+int32_t  tele_host_bt_set_peer(uint32_t host, const uint8_t *peer_id, size_t peer_id_len, const TeleHostBtPeerConfig *cfg);
+int32_t  tele_host_bt_request_pair(uint32_t host, const uint8_t *peer_id, size_t peer_id_len, const uint8_t *bt_addr, size_t bt_addr_len, uint32_t timeout_sec);
+int32_t  tele_host_bt_send_frame(uint32_t host, const uint8_t *peer_id, size_t peer_id_len, const uint8_t *frame, size_t frame_len);
+int32_t  tele_host_bt_poll_frame(uint32_t host, TeleHostBtFrame *out_frames, size_t max_frames);
+int32_t  tele_host_bt_peer_stats(uint32_t host, const uint8_t *peer_id, size_t peer_id_len, TeleHostBtPeerStats *out_stats);
+int32_t  tele_host_bt_disconnect_peer(uint32_t host, const uint8_t *peer_id, size_t peer_id_len);
 
 #ifdef __cplusplus
 }

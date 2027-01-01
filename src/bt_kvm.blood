@@ -1,0 +1,483 @@
+namespace tele_core
+
+pub const BT_USB_BYPASS_RTT_US: u32 = 2500
+pub const BT_PAIR_CLIENT_DELAY_US: u64 = 600000
+pub const BT_PING_INTERVAL_US: u64 = 1000000
+
+pub struct BtPeerState {
+    pub id: tele_proto.PeerId
+    pub remote_addr: [u8; 6] = [0; 6]
+    pub remote_psm: u16 = 0
+    pub remote_token: [u8; 8] = [0; 8]
+    pub remote_caps: u8 = 0
+    pub remote_key_share: [u8; 32] = [0; 32]
+    pub has_remote_info: bool = false
+    pub session_key: [u8; 32] = [0; 32]
+    pub has_session_key: bool = false
+    pub active_lane: u8 = 0
+    pub l2cap_connected: bool = false
+    pub ble_connected: bool = false
+    pub classic_paired: bool = false
+    pub pairing_state: u8 = 0
+    pub tx_frames: u32 = 0
+    pub rx_frames: u32 = 0
+    pub tx_drops: u32 = 0
+    pub rssi_dbm: i32 = -127
+    pub bt_rtt_us: u32 = 0
+    pub bt_jitter_us: u32 = 0
+    pub bt_rx_wins: u32 = 0
+    pub wifi_rx_wins: u32 = 0
+    pub last_ping_us: u64 = 0
+    pub pair_delayed_us: u64 = 0
+    pub last_rx_tx_lo: u32 = 0
+    pub last_rx_tx_full: u64 = 0
+    pub has_rx_tx_clock: bool = false
+}
+
+pub struct BtKvmState {
+    pub local_info: tele_host.TeleHostBtLocalInfo = tele_host.TeleHostBtLocalInfo {}
+    pub local_key_share: [u8; 32] = [0; 32]
+    pub has_local_key: bool = false
+    pub peers: Vec<BtPeerState> = []
+}
+
+pub fn BtKvmState.new() -> BtKvmState { BtKvmState {} }
+
+pub fn bt_addr_is_zero(addr: [u8; 6]) -> bool {
+    (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]) == 0
+}
+
+pub fn format_bt_addr(addr: [u8; 6]) -> str {
+    if bt_addr_is_zero(addr) { return "" }
+    let hex = std.text.ascii_upper_str(std.enc.hex_str(addr))
+    "${hex[0..2]}:${hex[2..4]}:${hex[4..6]}:${hex[6..8]}:${hex[8..10]}:${hex[10..12]}"
+}
+
+pub fn bt_lane_name(lane: u8) -> str {
+    if lane == tele_host.TELE_BT_LANE_L2CAP { "l2cap" }
+    else if lane == tele_host.TELE_BT_LANE_BLE_GATT { "ble_gatt" }
+    else { "none" }
+}
+
+pub fn bt_pairing_state_name(state: u8) -> str {
+    if state == tele_host.TELE_BT_PAIR_IN_PROGRESS { "pairing" }
+    else if state == tele_host.TELE_BT_PAIR_PAIRED { "paired" }
+    else if state == tele_host.TELE_BT_PAIR_FAILED { "failed" }
+    else { "idle" }
+}
+
+priv fn BtKvmState.peer_index(b: BtKvmState, id: tele_proto.PeerId) -> Option<u64> {
+    for i in 0..b.peers.len() {
+        if b.peers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn BtKvmState.ensure_peer(mut b: BtKvmState, id: tele_proto.PeerId) -> u64 {
+    if b.peer_index(id) is .Some(i) { return i }
+    b.peers.push(BtPeerState { id })
+    b.peers.len() - 1
+}
+
+pub fn Coordinator.init_bt_local(mut c: Coordinator, info: tele_host.TeleHostBtLocalInfo, key_share: [u8; 32]) {
+    c.bt.local_info = info
+    c.bt.local_key_share = key_share
+    c.bt.has_local_key = true
+}
+
+pub fn Coordinator.send_bt_info(mut c: Coordinator, id: tele_proto.PeerId, want_bt_pair: bool) {
+    if !c.trust.is_trusted(id) { return }
+    let info = c.bt.local_info
+    let share = if c.bt.has_local_key { c.bt.local_key_share } else { c.local_id.bytes }
+    c.control(id, .BtTransportInfo {
+        bt_addr: info.bt_addr,
+        l2cap_psm: info.l2cap_psm,
+        ble_token: info.ble_token,
+        session_key: share,
+        caps: info.caps,
+        want_bt_pair,
+    })
+}
+
+pub fn Coordinator.on_bt_transport_info(mut c: Coordinator, id: tele_proto.PeerId,
+    bt_addr: [u8; 6], l2cap_psm: u16, ble_token: [u8; 8], remote_share: [u8; 32],
+    caps: u8, want_bt_pair: bool, now: u64) {
+    if !c.trust.is_trusted(id) { return }
+    let i = c.bt.ensure_peer(id)
+    let local_share = if c.bt.has_local_key { c.bt.local_key_share } else { c.local_id.bytes }
+    let shared = tele_proto.derive_bt_session_key(c.local_id, id, local_share, remote_share)
+    c.bt.peers[i].remote_addr = bt_addr
+    c.bt.peers[i].remote_psm = if l2cap_psm != 0 { l2cap_psm } else { tele_host.TELE_BT_KVM_PSM_DEFAULT }
+    c.bt.peers[i].remote_token = ble_token
+    c.bt.peers[i].remote_caps = caps
+    c.bt.peers[i].remote_key_share = remote_share
+    c.bt.peers[i].has_remote_info = true
+    c.bt.peers[i].session_key = shared
+    c.bt.peers[i].has_session_key = true
+
+    let local_caps = c.bt.local_info.caps
+    let enable_l2cap: u8 = if ((local_caps & tele_host.TELE_BT_CAP_L2CAP_CLIENT) != 0 &&
+        (caps & tele_host.TELE_BT_CAP_L2CAP_SERVER) != 0) ||
+        ((local_caps & tele_host.TELE_BT_CAP_L2CAP_SERVER) != 0 &&
+        (caps & tele_host.TELE_BT_CAP_L2CAP_CLIENT) != 0) { 1 } else { 0 }
+    let enable_ble: u8 = if ((local_caps & tele_host.TELE_BT_CAP_BLE_CENTRAL) != 0 &&
+        (caps & tele_host.TELE_BT_CAP_BLE_PERIPHERAL) != 0) ||
+        ((local_caps & tele_host.TELE_BT_CAP_BLE_PERIPHERAL) != 0 &&
+        (caps & tele_host.TELE_BT_CAP_BLE_CENTRAL) != 0) { 1 } else { 0 }
+    let cfg = tele_host.TeleHostBtPeerConfig {
+        bt_addr,
+        l2cap_psm: c.bt.peers[i].remote_psm,
+        ble_token,
+        caps,
+        enable_l2cap,
+        enable_ble_gatt: enable_ble,
+    }
+    c.host_ops.push(.BtSetPeer { id, cfg })
+
+    if want_bt_pair && !bt_addr_is_zero(bt_addr) {
+        if (local_caps & tele_host.TELE_BT_CAP_L2CAP_SERVER) != 0 {
+            // Receiver opens scoped 30s BlueZ Pairable + Agent window immediately.
+            c.host_ops.push(.BtRequestPair { id, bt_addr, timeout_sec: 30 })
+        } else if (local_caps & tele_host.TELE_BT_CAP_L2CAP_CLIENT) != 0 {
+            // Controller waits 600 ms so receiver's scoped BlueZ pairing window is open first.
+            c.bt.peers[i].pair_delayed_us = now + BT_PAIR_CLIENT_DELAY_US
+        }
+    }
+    c.dirty = true
+}
+
+pub fn Coordinator.request_bt_pair_peer(mut c: Coordinator, id: tele_proto.PeerId, now: u64) -> Result<str, str> {
+    if !c.trust.is_trusted(id) { return .Err("unknown peer") }
+    let .Some(i) = c.bt.peer_index(id) else { return .Err("peer has not exchanged Bluetooth info yet") }
+    let addr = c.bt.peers[i].remote_addr
+    if bt_addr_is_zero(addr) { return .Err("peer has no Classic Bluetooth address") }
+    c.send_bt_info(id, true)
+    let local_caps = c.bt.local_info.caps
+    if (local_caps & tele_host.TELE_BT_CAP_L2CAP_SERVER) != 0 {
+        c.host_ops.push(.BtRequestPair { id, bt_addr: addr, timeout_sec: 30 })
+    } else if (local_caps & tele_host.TELE_BT_CAP_L2CAP_CLIENT) != 0 {
+        c.bt.peers[i].pair_delayed_us = now + BT_PAIR_CLIENT_DELAY_US
+    }
+    c.dirty = true
+    .Ok("ok")
+}
+
+pub fn Coordinator.on_bt_disconnect_peer(mut c: Coordinator, id: tele_proto.PeerId) {
+    if c.bt.peer_index(id) is .Some(i) {
+        c.bt.peers[i].active_lane = tele_host.TELE_BT_LANE_NONE
+        c.bt.peers[i].l2cap_connected = false
+        c.bt.peers[i].ble_connected = false
+        c.bt.peers[i].pair_delayed_us = 0
+        c.bt.peers[i].has_rx_tx_clock = false
+    }
+    c.host_ops.push(.BtDisconnectPeer(id))
+}
+
+pub fn Coordinator.revoke_bt_peer(mut c: Coordinator, id: tele_proto.PeerId) {
+    c.bt.peers.retain(|p| p.id != id)
+    c.host_ops.push(.BtDisconnectPeer(id))
+}
+
+pub fn Coordinator.update_bt_peer_stats(mut c: Coordinator, id: tele_proto.PeerId, s: tele_host.TeleHostBtPeerStats) {
+    let i = c.bt.ensure_peer(id)
+    let prev_lane = c.bt.peers[i].active_lane
+    let prev_paired = c.bt.peers[i].classic_paired
+    let prev_pair_st = c.bt.peers[i].pairing_state
+    c.bt.peers[i].active_lane = s.active_lane
+    c.bt.peers[i].l2cap_connected = s.l2cap_connected != 0
+    c.bt.peers[i].ble_connected = s.ble_connected != 0
+    c.bt.peers[i].classic_paired = s.classic_paired != 0
+    c.bt.peers[i].pairing_state = s.pairing_state
+    c.bt.peers[i].tx_frames = s.tx_frames
+    c.bt.peers[i].rx_frames = s.rx_frames
+    c.bt.peers[i].tx_drops = s.tx_drops
+    if s.rssi_dbm < 0 && s.rssi_dbm > -127 { c.bt.peers[i].rssi_dbm = s.rssi_dbm }
+    if prev_lane != s.active_lane || prev_paired != (s.classic_paired != 0) || prev_pair_st != s.pairing_state {
+        c.dirty = true
+    }
+}
+
+/// Best-of-both-worlds 3-lane race:
+/// Direct USB (< 2.5 ms Iroh RTT) uses Iroh only; otherwise race 20-byte authenticated BT frame
+/// over Classic BT L2CAP (preferred) or 20-byte BLE GATT WriteWithoutResponse alongside Iroh QUIC.
+pub fn Coordinator.maybe_race_bt(mut c: Coordinator, id: tele_proto.PeerId, packet: tele_proto.Datagram) {
+    if c.paths.health(id) is .Some(h) {
+        if h.rtt_us > 0 && h.rtt_us < BT_USB_BYPASS_RTT_US { return }
+    }
+    let .Some(i) = c.bt.peer_index(id) else { return }
+    if !c.bt.peers[i].has_session_key || c.bt.peers[i].active_lane == tele_host.TELE_BT_LANE_NONE { return }
+    let .Some(frame) = tele_proto.bt_kvm_from_datagram(packet) else { return }
+    let raw = tele_proto.encode_bt_kvm(frame, c.bt.peers[i].session_key)
+    c.host_ops.push(.BtSendFrame { id, frame: raw })
+}
+
+@overflow(wrap)
+priv fn reconstruct_tx_ts(mut p: BtPeerState, tx_lo: u32, now: u64) -> u64 {
+    if !p.has_rx_tx_clock {
+        p.has_rx_tx_clock = true
+        p.last_rx_tx_lo = tx_lo
+        p.last_rx_tx_full = now
+        return now
+    }
+    let delta = (tx_lo - p.last_rx_tx_lo).cast_signed()
+    let next = if delta >= 0 {
+        p.last_rx_tx_full + delta.to_u64()
+    } else {
+        p.last_rx_tx_full.saturating_sub((0i64 - delta.to_i64()).to_u64())
+    }
+    p.last_rx_tx_lo = tx_lo
+    p.last_rx_tx_full = next
+    next
+}
+
+@overflow(wrap)
+priv fn update_bt_rtt(mut p: BtPeerState, echo_lo: u32, now: u64) {
+    let now_lo = (now & 0xffffffffu64).to_u32()
+    let rtt = now_lo - echo_lo
+    if rtt == 0 || rtt > 2000000 { return }
+    if p.bt_rtt_us == 0 {
+        p.bt_rtt_us = rtt
+        p.bt_jitter_us = 0
+    } else {
+        let diff = if rtt >= p.bt_rtt_us { rtt - p.bt_rtt_us } else { p.bt_rtt_us - rtt }
+        p.bt_jitter_us = (p.bt_jitter_us * 15 + diff) / 16
+        p.bt_rtt_us = (p.bt_rtt_us * 7 + rtt) / 8
+    }
+}
+
+priv fn Coordinator.auth_bt_frame(c: Coordinator, raw: [u8; 20], lo: u32, hi: u32) -> Option<(u64, tele_proto.BtKvmFrame)> {
+    let hint = combine_target_id(lo, hi)
+    if hint != 0 {
+        for i in 0..c.bt.peers.len() {
+            if peer_num_id(c.bt.peers[i].id) == hint && c.bt.peers[i].has_session_key {
+                if (try tele_proto.decode_bt_kvm(raw, c.bt.peers[i].session_key)) is .Ok(frame) {
+                    return .Some((i, frame))
+                }
+            }
+        }
+    }
+    for i in 0..c.bt.peers.len() {
+        if !c.bt.peers[i].has_session_key { continue }
+        if (try tele_proto.decode_bt_kvm(raw, c.bt.peers[i].session_key)) is .Ok(frame) {
+            return .Some((i, frame))
+        }
+    }
+    .None
+}
+
+pub fn input_event(p: tele_proto.DatagramPayload) -> Option<tele_host.TeleHostInputEvent> {
+    let e = tele_host.TeleHostInputEvent {}
+    match p {
+        .PointerMotion { dx, dy, .. } => { e.kind = 1; e.dx = dx; e.dy = dy },
+        .PointerAbs { x, y, display_id } => { e.kind = 2; e.x = x; e.y = y; e.target_id = display_id },
+        .MouseButton { button, pressed } => { e.kind = 3; e.code = button.to_u32(); e.value = if pressed { 1 } else { 0 } },
+        .Scroll { dx_256, dy_256, .. } => { e.kind = 4; e.x = dx_256; e.y = dy_256 },
+        .Key { scancode, pressed, modifiers } => {
+            e.kind = 5; e.code = scancode; e.value = (modifiers & 4294901760) | (if pressed { 1 } else { 0 })
+        },
+        .TrackpadGesture { kind, phase, dx, dy, .. } => {
+            e.kind = 6; e.code = kind.to_u32(); e.value = phase.to_u32(); e.dx = dx; e.dy = dy
+        },
+        _ => return .None,
+    }
+    .Some(e)
+}
+
+/// Shared KVM datagram entry point for both Iroh Wi-Fi QUIC and direct Bluetooth KVM.
+/// Returns true if accepted as a brand-new sequence number (winning the race).
+pub fn Coordinator.on_kvm_datagram(mut c: Coordinator, id: tele_proto.PeerId,
+    packet: tele_proto.Datagram, now: u64, from_bt: bool) -> bool {
+    let .Some(peer) = c.trust.lookup(id) else { return false }
+    if !c.paths.accept(id, packet.seq) { return false }
+    if !from_bt { c.record_wifi_rx_win(id) }
+    if c.owner == (KvmOwner.RemoteControlling { peer_id: id }) { c.remote_seen_us = now }
+    if !peer.allow_kvm { return true }
+    let owns_input = c.owner == (KvmOwner.ReceivingRemote { peer_id: id })
+    if !owns_input && !c.has_capture(id) { return true }
+    if c.handle_remote_input(id, packet, now, owns_input) { return true }
+    if input_event(packet.payload) is .Some(e) {
+        c.host_ops.push(.Inject(c.remap(id, e)))
+    }
+    true
+}
+
+pub fn Coordinator.init_bt_from_host(mut c: Coordinator, h: tele_host.LiveHost)
+    needs { std.sys.Random, tele_host.HostFfi } {
+    let info = (try h.bt_local_info()).ok() ?? tele_host.TeleHostBtLocalInfo {}
+    let share: [u8; 32] = c.local_id.bytes
+    if (try std.sys.Random.bytes(32)) is .Ok(raw) {
+        for i in 0..32 { share[i] = raw[i] }
+    }
+    c.init_bt_local(info, share)
+}
+
+/// Authenticate, decode, and process an incoming 20-byte BT KVM frame (L2CAP or BLE GATT).
+pub fn Coordinator.on_bt_frame(mut c: Coordinator, frame: tele_host.TeleHostBtFrame, now: u64) {
+    if frame.len != 20 { return }
+    let .Some((idx, decoded)) = c.auth_bt_frame(frame.data, frame.peer_lo, frame.peer_hi) else { return }
+    let id = c.bt.peers[idx].id
+    if !c.trust.is_trusted(id) { return }
+    if frame.lane != tele_host.TELE_BT_LANE_NONE {
+        c.bt.peers[idx].active_lane = frame.lane
+        if frame.lane == tele_host.TELE_BT_LANE_L2CAP { c.bt.peers[idx].l2cap_connected = true }
+        else if frame.lane == tele_host.TELE_BT_LANE_BLE_GATT { c.bt.peers[idx].ble_connected = true }
+    }
+    match decoded.payload {
+        .Ping { tx_us_lo, .. } => {
+            let pong = tele_proto.BtKvmFrame.new(decoded.seq, .Pong { echo_us_lo: tx_us_lo, rx_lane: frame.lane })
+            let wire = tele_proto.encode_bt_kvm(pong, c.bt.peers[idx].session_key)
+            c.host_ops.push(.BtSendFrame { id, frame: wire })
+            return
+        },
+        .Pong { echo_us_lo, .. } => {
+            update_bt_rtt(mut c.bt.peers[idx], echo_us_lo, now)
+            return
+        },
+        _ => {},
+    }
+    let ts = if decoded.payload.tx_us_lo() is .Some(lo) {
+        reconstruct_tx_ts(mut c.bt.peers[idx], lo, now)
+    } else { now }
+    let .Some(pkt) = tele_proto.datagram_from_bt_kvm(decoded, ts) else { return }
+    if c.on_kvm_datagram(id, pkt, now, true) {
+        c.bt.peers[idx].bt_rx_wins += 1
+    }
+}
+
+pub fn Coordinator.record_wifi_rx_win(mut c: Coordinator, id: tele_proto.PeerId) {
+    if c.bt.peer_index(id) is .Some(i) { c.bt.peers[i].wifi_rx_wins += 1 }
+}
+
+pub fn Coordinator.tick_bt(mut c: Coordinator, now: u64) {
+    for i in 0..c.bt.peers.len() {
+        let pid = c.bt.peers[i].id
+        if c.bt.peers[i].pair_delayed_us != 0 && now >= c.bt.peers[i].pair_delayed_us {
+            c.bt.peers[i].pair_delayed_us = 0
+            let addr = c.bt.peers[i].remote_addr
+            if !bt_addr_is_zero(addr) {
+                c.host_ops.push(.BtRequestPair { id: pid, bt_addr: addr, timeout_sec: 30 })
+            }
+        }
+        if c.bt.peers[i].has_session_key && c.bt.peers[i].active_lane != tele_host.TELE_BT_LANE_NONE &&
+            now.saturating_sub(c.bt.peers[i].last_ping_us) >= BT_PING_INTERVAL_US {
+            c.bt.peers[i].last_ping_us = now
+            let ping = tele_proto.BtKvmFrame.new(0, .Ping {
+                tx_us_lo: (now & 0xffffffffu64).to_u32(),
+                lane_hint: c.bt.peers[i].active_lane,
+            })
+            let wire = tele_proto.encode_bt_kvm(ping, c.bt.peers[i].session_key)
+            c.host_ops.push(.BtSendFrame { id: pid, frame: wire })
+        }
+    }
+}
+
+pub fn Coordinator.bt_pair_by_target(mut c: Coordinator, target: u64, now: u64) {
+    for p in c.trust.peers_view() {
+        if peer_num_id(p.peer_id) == target {
+            let _ = c.request_bt_pair_peer(p.peer_id, now)
+            return
+        }
+    }
+}
+
+pub fn Coordinator.write_local_bt_json(c: Coordinator, mut w: std.json.Writer) {
+    let info = c.bt.local_info
+    w.field("bt_local_addr", format_bt_addr(info.bt_addr))
+    w.field("bt_l2cap_psm", info.l2cap_psm)
+    w.field("bt_powered", info.powered != 0)
+    w.field("bt_authorized", info.authorized != 0)
+    w.field("bt_pairing_window", info.pairing_window != 0)
+}
+
+pub fn Coordinator.write_peer_bt_json(c: Coordinator, mut w: std.json.Writer, id: tele_proto.PeerId) {
+    if c.bt.peer_index(id) is .Some(i) {
+        let can_pair = !bt_addr_is_zero(c.bt.peers[i].remote_addr) &&
+            (c.bt.peers[i].remote_caps & tele_host.TELE_BT_CAP_SSP_PAIR) != 0
+        w.field("bt_lane", bt_lane_name(c.bt.peers[i].active_lane))
+        w.field("bt_l2cap_connected", c.bt.peers[i].l2cap_connected)
+        w.field("bt_ble_connected", c.bt.peers[i].ble_connected)
+        w.field("bt_classic_paired", c.bt.peers[i].classic_paired)
+        w.field("bt_can_pair", can_pair)
+        w.field("bt_pairing_state", bt_pairing_state_name(c.bt.peers[i].pairing_state))
+        w.field("bt_rtt_us", c.bt.peers[i].bt_rtt_us)
+        w.field("bt_jitter_us", c.bt.peers[i].bt_jitter_us)
+        w.field("bt_rx_wins", c.bt.peers[i].bt_rx_wins)
+        w.field("wifi_rx_wins", c.bt.peers[i].wifi_rx_wins)
+        w.field("bt_tx_frames", c.bt.peers[i].tx_frames)
+        w.field("bt_rx_frames", c.bt.peers[i].rx_frames)
+        w.field("bt_tx_drops", c.bt.peers[i].tx_drops)
+    } else {
+        w.field("bt_lane", "none")
+        w.field("bt_l2cap_connected", false)
+        w.field("bt_ble_connected", false)
+        w.field("bt_classic_paired", false)
+        w.field("bt_can_pair", false)
+        w.field("bt_pairing_state", "idle")
+        w.field("bt_rtt_us", 0u32)
+        w.field("bt_jitter_us", 0u32)
+        w.field("bt_rx_wins", 0u32)
+        w.field("wifi_rx_wins", 0u32)
+        w.field("bt_tx_frames", 0u32)
+        w.field("bt_rx_frames", 0u32)
+        w.field("bt_tx_drops", 0u32)
+    }
+}
+
+pub fn perform_bt_op(h: tele_host.LiveHost, op: HostOp) -> bool needs { tele_host.HostFfi } fails { tele_host.HostError } {
+    match op {
+        .BtSetPeer { id, cfg } => { h.bt_set_peer(id.bytes, cfg)?; true },
+        .BtRequestPair { id, bt_addr, timeout_sec } => { h.bt_request_pair(id.bytes, bt_addr, timeout_sec)?; true },
+        .BtSendFrame { id, frame } => { let _ = h.bt_send_frame(id.bytes, frame)?; true },
+        .BtDisconnectPeer(id) => { h.bt_disconnect_peer(id.bytes)?; true },
+        _ => false,
+    }
+}
+
+pub fn simulate_bt_op(mut h: tele_host.SimHost, op: HostOp) -> bool fails { tele_host.HostError } {
+    match op {
+        .BtSetPeer { id, cfg } => { h.bt_set_peer(id.bytes, cfg)?; true },
+        .BtRequestPair { id, bt_addr, timeout_sec } => { h.bt_request_pair(id.bytes, bt_addr, timeout_sec)?; true },
+        .BtSendFrame { id, frame } => { let _ = h.bt_send_frame(id.bytes, frame)?; true },
+        .BtDisconnectPeer(id) => { h.bt_disconnect_peer(id.bytes)?; true },
+        _ => false,
+    }
+}
+
+pub fn LiveDaemon.poll_bt(mut d: LiveDaemon, now: u64) needs { tele_host.HostFfi } {
+    let frames = [tele_host.TeleHostBtFrame {}; 64]
+    if (try d.host.bt_poll_frame(mut frames)) is .Ok(count) {
+        let n = count.to_u64()
+        for i in 0..n { d.coord.on_bt_frame(frames[i], now) }
+    }
+}
+
+pub fn LiveDaemon.stats_bt(mut d: LiveDaemon) needs { tele_host.HostFfi, tele_net.IrohFfi } {
+    if (try d.host.bt_local_info()) is .Ok(info) {
+        if info != d.coord.bt.local_info {
+            let ready_now = (bt_addr_is_zero(d.coord.bt.local_info.bt_addr) && !bt_addr_is_zero(info.bt_addr)) ||
+                (d.coord.bt.local_info.powered == 0 && info.powered != 0)
+            d.coord.bt.local_info = info
+            d.coord.dirty = true
+            if ready_now {
+                for p in d.coord.trust.peers_view() {
+                    if tele_layout.get_peer(d.coord.layout, p.peer_id.to_hex()) is .Some(n) {
+                        if n.online { d.coord.send_bt_info(p.peer_id, false) }
+                    }
+                }
+            }
+        }
+    }
+    if d.coord.ble_status != .Ready {
+        if (try d.endpoint.ble_status()) is .Ok(st) {
+            if st != d.coord.ble_status {
+                d.coord.ble_status = st
+                d.coord.dirty = true
+            }
+        }
+    }
+    for p in d.coord.trust.peers_view() {
+        if (try d.host.bt_peer_stats(p.peer_id.bytes)) is .Ok(st) {
+            d.coord.update_bt_peer_stats(p.peer_id, st)
+        }
+    }
+}

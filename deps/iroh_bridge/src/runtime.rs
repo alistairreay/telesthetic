@@ -215,27 +215,43 @@ async fn start(cfg: TeleIrohConfig, key: SecretKey) -> Option<(Arc<State>, Vec<J
     let mut note = String::new();
     let mut ble = None;
     if cfg.enable_ble == 1 {
-        // Isolate adapter initialization failures, including platform backend panics.
-        match AssertUnwindSafe(async {
-            let central = Arc::new(Central::new().await?);
-            let adapter = BleTransport::builder()
-                .central(central.clone())
-                .build(key.public())
-                .await?;
-            Ok::<_, iroh_ble_transport::BleError>((adapter, central))
-        })
-        .catch_unwind()
-        .await
-        {
-            Ok(Ok((adapter, central))) => {
-                builder = builder
-                    .hooks(adapter.dedup_hook())
-                    .add_custom_transport(adapter.as_custom_transport())
-                    .address_lookup(adapter.address_lookup());
-                ble = Some((adapter, central));
+        // Retry once only if failure was fast/transient (never stack multi-second TCC timeouts).
+        for attempt in 0..2u32 {
+            let t0 = Instant::now();
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            Ok(Err(e)) => note = format!("BLE unavailable: {e}"),
-            Err(_) => note = "BLE backend panicked during initialization".into(),
+            match AssertUnwindSafe(async {
+                let central = Arc::new(Central::new().await?);
+                let adapter = BleTransport::builder()
+                    .central(central.clone())
+                    .build(key.public())
+                    .await?;
+                Ok::<_, iroh_ble_transport::BleError>((adapter, central))
+            })
+            .catch_unwind()
+            .await
+            {
+                Ok(Ok((adapter, central))) => {
+                    builder = builder
+                        .hooks(adapter.dedup_hook())
+                        .add_custom_transport(adapter.as_custom_transport())
+                        .address_lookup(adapter.address_lookup());
+                    ble = Some((adapter, central));
+                    note.clear();
+                    break;
+                }
+                Ok(Err(e)) => {
+                    note = format!("BLE unavailable: {e}");
+                    if t0.elapsed() >= Duration::from_secs(2) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    note = "BLE backend panicked during initialization".into();
+                    break;
+                }
+            }
         }
     }
     let endpoint = match builder.bind().await {
@@ -283,6 +299,9 @@ async fn start(cfg: TeleIrohConfig, key: SecretKey) -> Option<(Arc<State>, Vec<J
             TeleIrohEvent::new(TELE_EV_BLE_STATE, 2, [0; 32]),
             Bytes::new(),
         );
+        if cfg.enable_ble == 1 {
+            tasks.push(tokio::spawn(watch_ble_recovery(state.clone())));
+        }
     }
     if cfg.enable_mdns == 1 {
         tasks.push(tokio::spawn(beacon(state.clone())));
@@ -309,6 +328,33 @@ pub(crate) fn destroy(id: u32) -> Result<i32, i32> {
     drop(bridge);
     runtime.shutdown_timeout(Duration::from_secs(2));
     Ok(TELE_IROH_OK)
+}
+
+async fn watch_ble_recovery(state: Arc<State>) {
+    // Low-frequency recovery probe when Bluetooth permission or power settles after launch.
+    let mut tick = interval(Duration::from_secs(12));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let ready = AssertUnwindSafe(async {
+            let central: Central = Central::new().await.ok()?;
+            central.wait_ready(Duration::from_secs(2)).await.ok()?;
+            Some(())
+        })
+        .catch_unwind()
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if ready {
+            state.ble_status.store(1, Ordering::Relaxed);
+            state.events.push(
+                TeleIrohEvent::new(TELE_EV_BLE_STATE, 1, [0; 32]),
+                Bytes::new(),
+            );
+            return;
+        }
+    }
 }
 
 async fn watch_ble(state: Arc<State>, ble: Arc<BleTransport>, central: Arc<Central>) {

@@ -299,3 +299,35 @@ pub fn LiveHost.dnd_begin_native_drag(h: LiveHost, x: i32, y: i32, paths: [str])
 pub fn LiveHost.ui_update_state_json(h: LiveHost, json: str) needs { HostFfi } fails { HostError } {
     h.ui_update_state_json_bytes(json)?
 }
+
+pub fn LiveHost.bt_local_info(h: LiveHost) -> TeleHostBtLocalInfo needs { HostFfi } fails { HostError } {
+    let info = TeleHostBtLocalInfo {}
+    status(HostFfi.bt_local_info(h.handle, mut info))?
+    info
+}
+
+pub fn LiveHost.bt_set_peer(h: LiveHost, peer_id: [u8], cfg: TeleHostBtPeerConfig) needs { HostFfi } fails { HostError } {
+    status(HostFfi.bt_set_peer(h.handle, peer_id, cfg))?
+}
+
+pub fn LiveHost.bt_request_pair(h: LiveHost, peer_id: [u8], bt_addr: [u8], timeout_sec: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.bt_request_pair(h.handle, peer_id, bt_addr, timeout_sec))?
+}
+
+pub fn LiveHost.bt_send_frame(h: LiveHost, peer_id: [u8], frame: [u8]) -> u8 needs { HostFfi } fails { HostError } {
+    count(HostFfi.bt_send_frame(h.handle, peer_id, frame))?.to_u8()
+}
+
+pub fn LiveHost.bt_poll_frame(h: LiveHost, mut out_frames: [TeleHostBtFrame]) -> u32 needs { HostFfi } fails { HostError } {
+    count(HostFfi.bt_poll_frame(h.handle, mut out_frames))?
+}
+
+pub fn LiveHost.bt_peer_stats(h: LiveHost, peer_id: [u8]) -> TeleHostBtPeerStats needs { HostFfi } fails { HostError } {
+    let stats = TeleHostBtPeerStats {}
+    status(HostFfi.bt_peer_stats(h.handle, peer_id, mut stats))?
+    stats
+}
+
+pub fn LiveHost.bt_disconnect_peer(h: LiveHost, peer_id: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.bt_disconnect_peer(h.handle, peer_id))?
+}

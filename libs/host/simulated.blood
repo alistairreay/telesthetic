@@ -27,6 +27,24 @@ pub struct SimViewer {
     pub rgba: Vec<SimFrame> = []
 }
 
+@derive(Copy)
+pub struct SimBtTx {
+    pub peer_id: [u8; 32]
+    pub lane: u8
+    pub frame: [u8; 20]
+}
+pub struct SimBtPeer {
+    pub peer_id: [u8; 32]
+    pub cfg: TeleHostBtPeerConfig
+    pub stats: TeleHostBtPeerStats
+}
+@derive(Copy)
+pub struct SimBtPairReq {
+    pub peer_id: [u8; 32]
+    pub bt_addr: [u8; 6]
+    pub timeout_sec: u32
+}
+
 // Tests can seed the clock, devices, and pending events directly.
 pub struct SimHost {
     pub closed: bool = false
@@ -57,6 +75,11 @@ pub struct SimHost {
     pub actions: Vec<TeleHostUiAction> = []
     pub text_actions: Vec<SimUiTextAction> = []
     pub pumps: u64 = 0
+    pub bt_local: TeleHostBtLocalInfo = TeleHostBtLocalInfo {}
+    pub bt_peers: Vec<SimBtPeer> = []
+    pub bt_tx: Vec<SimBtTx> = []
+    pub bt_rx: Vec<TeleHostBtFrame> = []
+    pub bt_pair_reqs: Vec<SimBtPairReq> = []
     priv next_id: u32 = 1
 }
 
@@ -453,4 +476,84 @@ pub fn SimHost.ui_pump(mut h: SimHost, timeout_ms: u32) fails { HostError } {
     h.require_open()?
     h.pumps += 1
     h.advance_clock_us(timeout_ms.to_u64() * 1000)
+}
+
+priv fn sim_peer_bytes(raw: [u8]) -> [u8; 32] fails { HostError } {
+    if raw.len() != 32 { fail HostError.InvalidArg }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+priv fn SimHost.bt_peer_idx(h: SimHost, id: [u8; 32]) -> Option<u64> {
+    for i in 0..h.bt_peers.len() {
+        if h.bt_peers[i].peer_id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SimHost.bt_local_info(h: SimHost) -> TeleHostBtLocalInfo fails { HostError } {
+    h.require_open()?
+    h.bt_local
+}
+
+pub fn SimHost.bt_set_peer(mut h: SimHost, peer_id: [u8], cfg: TeleHostBtPeerConfig) fails { HostError } {
+    h.require_open()?
+    let id = sim_peer_bytes(peer_id)?
+    if h.bt_peer_idx(id) is .Some(i) {
+        h.bt_peers[i].cfg = cfg
+    } else {
+        h.bt_peers.push(SimBtPeer { peer_id: id, cfg, stats: TeleHostBtPeerStats {} })
+    }
+}
+
+pub fn SimHost.bt_request_pair(mut h: SimHost, peer_id: [u8], bt_addr: [u8], timeout_sec: u32) fails { HostError } {
+    h.require_open()?
+    let id = sim_peer_bytes(peer_id)?
+    if bt_addr.len() != 6 { fail HostError.InvalidArg }
+    let addr: [u8; 6] = [0; 6]
+    for i in 0..6 { addr[i] = bt_addr[i] }
+    h.bt_pair_reqs.push(SimBtPairReq { peer_id: id, bt_addr: addr, timeout_sec })
+    if h.bt_peer_idx(id) is .Some(i) {
+        h.bt_peers[i].stats.pairing_state = TELE_BT_PAIR_IN_PROGRESS
+    }
+}
+
+pub fn SimHost.bt_send_frame(mut h: SimHost, peer_id: [u8], frame: [u8]) -> u8 fails { HostError } {
+    h.require_open()?
+    let id = sim_peer_bytes(peer_id)?
+    if frame.len() != 20 { fail HostError.InvalidArg }
+    let .Some(i) = h.bt_peer_idx(id) else { return TELE_BT_LANE_NONE }
+    let s = h.bt_peers[i].stats
+    let lane: u8 = if s.l2cap_connected != 0 { TELE_BT_LANE_L2CAP }
+        else if s.ble_connected != 0 { TELE_BT_LANE_BLE_GATT }
+        else { TELE_BT_LANE_NONE }
+    if lane == TELE_BT_LANE_NONE { return TELE_BT_LANE_NONE }
+    let raw: [u8; 20] = [0; 20]
+    for k in 0..20 { raw[k] = frame[k] }
+    h.bt_peers[i].stats.active_lane = lane
+    h.bt_peers[i].stats.tx_frames += 1
+    h.bt_tx.push(SimBtTx { peer_id: id, lane, frame: raw })
+    lane
+}
+
+pub fn SimHost.bt_poll_frame(mut h: SimHost, mut out_frames: [TeleHostBtFrame]) -> u32 fails { HostError } {
+    h.require_open()?
+    let n = std.num.min(h.bt_rx.len(), out_frames.len())
+    for i in 0..n { out_frames[i] = h.bt_rx[i] }
+    h.bt_rx = h.bt_rx.slice(n, h.bt_rx.len())
+    n.to_u32()
+}
+
+pub fn SimHost.bt_peer_stats(h: SimHost, peer_id: [u8]) -> TeleHostBtPeerStats fails { HostError } {
+    h.require_open()?
+    let id = sim_peer_bytes(peer_id)?
+    if h.bt_peer_idx(id) is .Some(i) { return h.bt_peers[i].stats }
+    TeleHostBtPeerStats {}
+}
+
+pub fn SimHost.bt_disconnect_peer(mut h: SimHost, peer_id: [u8]) fails { HostError } {
+    h.require_open()?
+    let id = sim_peer_bytes(peer_id)?
+    h.bt_peers.retain(|p| p.peer_id != id)
 }

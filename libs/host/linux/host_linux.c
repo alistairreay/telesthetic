@@ -158,6 +158,7 @@ uint32_t tele_host_init(uint8_t headless) {
     tele_linux_audio_sensor_init(h);
     tele_linux_share_init(h);
     tele_linux_ui_init(h);
+    tele_linux_bt_init(h);
     uint32_t handle = h->handle;
     tele_linux_host_unlock(h);
     return handle;
@@ -175,6 +176,7 @@ int32_t tele_host_shutdown(uint32_t host) {
     pthread_mutex_unlock(&table_mu);
     pthread_mutex_lock(&h->mu);
     h->active = 0;
+    tele_linux_bt_shutdown(h);
     tele_linux_ui_shutdown(h);
     tele_linux_share_shutdown(h);
     tele_linux_audio_sensor_shutdown(h);

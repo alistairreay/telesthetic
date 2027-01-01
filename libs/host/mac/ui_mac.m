@@ -83,11 +83,14 @@ static NSString *peerSubtitle(NSDictionary *p, NSDictionary *local) {
     unsigned mask = number(p[@"path_mask"]).unsignedIntValue;
     if (!number(p[@"online"]).boolValue) return @"Offline";
     NSString *edge = telePeerEdgeLabel(p, local), *link = nil;
+    NSString *btLane = [p[@"bt_lane"] isKindOfClass:NSString.class] ? p[@"bt_lane"] : @"none";
+    BOOL btOn = [btLane isEqualToString:@"l2cap"] || [btLane isEqualToString:@"ble_gatt"];
     double rttUs = number(p[@"rtt_us"]).doubleValue;
     if ((mask & 2) && !(mask & 1)) link = away(p) ? @"Away · Relay" : @"Relay";
     else if (away(p)) link = @"Away";
     else if ((mask & 1) && rttUs > 0 && rttUs < 2500.0) link = @"Direct USB";
-    else if ((mask & 4) && !(mask & 3)) link = @"Bluetooth";
+    else if (btOn && (mask & 1)) link = @"Bluetooth + Wi-Fi";
+    else if (btOn || ((mask & 4) && !(mask & 3))) link = @"Bluetooth";
     else link = (mask & 1) ? @"Wi-Fi" : @"Connected";
     return (edge && !away(p)) ? [NSString stringWithFormat:@"%@ · %@", edge, link] : link;
 }
@@ -285,6 +288,7 @@ static TeleHoverButton *textBtn(NSView *p, NSRect f, NSString *title, CGFloat pt
     self.needsDisplay = YES;
 }
 - (void)jump { sendAction(_host, peer, TELE_UI_ACT_FOCUS_PEER, 0); }
+- (void)boostBt { sendAction(_host, peer, TELE_UI_ACT_BT_PAIR, 0); }
 - (void)toggleStream { sendAction(_host, peer, streaming ? TELE_UI_ACT_CLOSE_DISPLAY : TELE_UI_ACT_OPEN_DISPLAY, 0); }
 - (void)toggleAuto { sendAction(_host, peer, TELE_UI_ACT_TOGGLE_AUTO, !autoPos); }
 - (void)revokePeer { sendAction(_host, peer, TELE_UI_ACT_REVOKE_PEER, 0); }
@@ -295,6 +299,9 @@ static TeleHoverButton *textBtn(NSView *p, NSRect f, NSString *title, CGFloat pt
     if (online && !away(peer) && !receiveOnly) {
         NSMenuItem *c = [m addItemWithTitle:focused ? @"Return to This Mac" : @"Control Display" action:@selector(jump) keyEquivalent:@""];
         c.target = self; c.enabled = !axBlocked;
+    }
+    if (online && number(peer[@"bt_can_pair"]).boolValue && !number(peer[@"bt_l2cap_connected"]).boolValue) {
+        [[m addItemWithTitle:@"Boost with Bluetooth" action:@selector(boostBt) keyEquivalent:@""] setTarget:self];
     }
     NSMenuItem *st = [m addItemWithTitle:streaming ? @"Close Display Stream" : @"Stream Display" action:@selector(toggleStream) keyEquivalent:@""];
     st.target = self; st.enabled = online;

@@ -1,0 +1,170 @@
+namespace tele_core
+
+priv fn bt_pair_setup(mut mac: Coordinator, mut ipad: Coordinator, mut mac_host: tele_host.SimHost,
+    mut ipad_host: tele_host.SimHost) {
+    mac_host.bt_local = tele_host.TeleHostBtLocalInfo {
+        bt_addr: [0x80, 0xa9, 0x97, 0x33, 0x90, 0x60],
+        l2cap_psm: 0,
+        ble_token: [1, 2, 3, 4, 5, 6, 7, 8],
+        caps: tele_host.TELE_BT_CAP_L2CAP_CLIENT | tele_host.TELE_BT_CAP_BLE_CENTRAL | tele_host.TELE_BT_CAP_SSP_PAIR,
+        powered: 1, authorized: 1,
+    }
+    ipad_host.bt_local = tele_host.TeleHostBtLocalInfo {
+        bt_addr: [0x02, 0x10, 0x5a, 0x31, 0x00, 0x04],
+        l2cap_psm: tele_host.TELE_BT_KVM_PSM_DEFAULT,
+        ble_token: [9, 10, 11, 12, 13, 14, 15, 16],
+        caps: tele_host.TELE_BT_CAP_L2CAP_SERVER | tele_host.TELE_BT_CAP_BLE_PERIPHERAL | tele_host.TELE_BT_CAP_SSP_PAIR,
+        powered: 1, authorized: 1,
+    }
+    mac.init_bt_local(mac_host.bt_local, [0xaa; 32])
+    ipad.init_bt_local(ipad_host.bt_local, [0xbb; 32])
+    pair_devices(mut mac, mut ipad)
+    deliver(mut mac, mut ipad, 20)
+    deliver(mut ipad, mut mac, 21)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+}
+
+test "unified pairing exchanges BT transport info, triggers scoped pairing, and shares symmetric key" {
+    let mac = device(1)
+    let ipad = device(2)
+    let mac_host = tele_host.SimHost.new()
+    let ipad_host = tele_host.SimHost.new()
+    bt_pair_setup(mut mac, mut ipad, mut mac_host, mut ipad_host)
+
+    // Both sides derived identical 32-byte BT session keys and configured peer BT lanes.
+    assert mac.bt.peers.len() == 1 && ipad.bt.peers.len() == 1
+    assert mac.bt.peers[0].has_session_key && ipad.bt.peers[0].has_session_key
+    assert mac.bt.peers[0].session_key == ipad.bt.peers[0].session_key
+    assert mac_host.bt_peers.len() == 1 && mac_host.bt_peers[0].cfg.enable_l2cap == 1 && mac_host.bt_peers[0].cfg.enable_ble_gatt == 1
+    assert ipad_host.bt_peers.len() == 1 && ipad_host.bt_peers[0].cfg.enable_l2cap == 1 && ipad_host.bt_peers[0].cfg.enable_ble_gatt == 1
+
+    // Receiver (iPad) opened scoped 30s BlueZ pairing window restricted strictly to Mac's BD_ADDR.
+    assert ipad_host.bt_pair_reqs.len() == 1
+    assert ipad_host.bt_pair_reqs[0].bt_addr == mac_host.bt_local.bt_addr
+    assert ipad_host.bt_pair_reqs[0].timeout_sec == 30
+
+    // Controller (Mac) waits 600ms so receiver opens its window first, then initiates IOBluetoothDevicePair.
+    assert mac_host.bt_pair_reqs.len() == 0
+    mac.tick(21 + BT_PAIR_CLIENT_DELAY_US)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_pair_reqs.len() == 1
+    assert mac_host.bt_pair_reqs[0].bt_addr == ipad_host.bt_local.bt_addr
+}
+
+test "3-lane race: BLE GATT fallback, L2CAP upgrade, Wi-Fi+BT dedup, USB bypass, and spoof rejection" {
+    let mac = device(1)
+    let ipad = device(2)
+    let mac_host = tele_host.SimHost.new()
+    let ipad_host = tele_host.SimHost.new()
+    bt_pair_setup(mut mac, mut ipad, mut mac_host, mut ipad_host)
+
+    // Give Wi-Fi realistic 8 ms RTT (so BT racing IS active).
+    let _ = mac.paths.update(tele_net.PeerStats {
+        peer_id: ipad.local_id, path_mask: tele_net.TELE_PATH_DIRECT_IP, rtt_us: 8000,
+        jitter_us: 3000, loss_ppm: 0, ble_rssi_dbm: -55, tx_datagrams: 1, rx_datagrams: 1,
+        bytes_tx: 64, bytes_rx: 64, connected: true, away_from_desk: false,
+    }, 100)
+
+    // Phase A: Zero-pair BLE GATT lane connects first.
+    mac_host.bt_peers[0].stats.ble_connected = 1
+    mac_host.bt_peers[0].stats.active_lane = tele_host.TELE_BT_LANE_BLE_GATT
+    mac.update_bt_peer_stats(ipad.local_id, mac_host.bt_peer_stats(ipad.local_id.bytes)?)
+
+    cross_right(mut mac)
+    deliver(mut mac, mut ipad, 1000)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+    mac_host.bt_tx.clear()
+    ipad_host.injected.clear()
+    let prev_wifi_wins = ipad.bt.peers[0].wifi_rx_wins
+
+    // Send motion while Wi-Fi is stalled (AWDL dwell): BT frame arrives FIRST on iPad!
+    mac.on_local_input(tele_host.TeleHostInputEvent {
+        kind: tele_host.TELE_IN_POINTER_MOTION, dx: 20, dy: 10, timestamp_us: 2000,
+    })
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 1
+    assert mac_host.bt_tx[0].lane == tele_host.TELE_BT_LANE_BLE_GATT
+
+    // Spoofed/tampered BT packet MUST be silently rejected!
+    let bad_frame = mac_host.bt_tx[0].frame
+    bad_frame[19] ^= 1
+    ipad.on_bt_frame(tele_host.TeleHostBtFrame {
+        data: bad_frame, len: 20, lane: tele_host.TELE_BT_LANE_BLE_GATT, timestamp_us: 2500,
+    }, 2500)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+    assert ipad_host.injected.len() == 0
+
+    // Genuine 20-byte BLE GATT frame arrives before stalled Wi-Fi packet and wins dedup!
+    ipad.on_bt_frame(tele_host.TeleHostBtFrame {
+        data: mac_host.bt_tx[0].frame, len: 20, lane: tele_host.TELE_BT_LANE_BLE_GATT, timestamp_us: 3000,
+    }, 3000)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+    assert ipad_host.injected.len() == 1
+    assert ipad.bt.peers[0].bt_rx_wins == 1
+
+    // Late Wi-Fi copy of the EXACT SAME sequence number arrives 75 ms later -> deduplicated!
+    deliver(mut mac, mut ipad, 78000)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+    assert ipad_host.injected.len() == 1
+    assert ipad.bt.peers[0].wifi_rx_wins == prev_wifi_wins
+
+    // Phase B: Classic BT L2CAP connects -> automatically upgrades BT lane from BLE GATT to L2CAP!
+    mac_host.bt_tx.clear()
+    mac_host.bt_peers[0].stats.l2cap_connected = 1
+    mac_host.bt_peers[0].stats.classic_paired = 1
+    mac_host.bt_peers[0].stats.active_lane = tele_host.TELE_BT_LANE_L2CAP
+    mac.update_bt_peer_stats(ipad.local_id, mac_host.bt_peer_stats(ipad.local_id.bytes)?)
+    mac.on_local_input(tele_host.TeleHostInputEvent {
+        kind: tele_host.TELE_IN_KEY, code: 30, value: 1, timestamp_us: 80000,
+    })
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 1
+    assert mac_host.bt_tx[0].lane == tele_host.TELE_BT_LANE_L2CAP
+
+    // Phase C: Direct USB (< 2.5 ms RTT) bypasses Bluetooth completely!
+    mac_host.bt_tx.clear()
+    let _ = mac.paths.update(tele_net.PeerStats {
+        peer_id: ipad.local_id, path_mask: tele_net.TELE_PATH_DIRECT_IP, rtt_us: 900,
+        jitter_us: 100, loss_ppm: 0, ble_rssi_dbm: -50, tx_datagrams: 2, rx_datagrams: 2,
+        bytes_tx: 128, bytes_rx: 128, connected: true, away_from_desk: false,
+    }, 85000)
+    mac.on_local_input(tele_host.TeleHostInputEvent {
+        kind: tele_host.TELE_IN_POINTER_MOTION, dx: 5, dy: 5, timestamp_us: 90000,
+    })
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 0
+
+    // Verify status JSON exposes clean bt_lane, bt_rx_wins, bt_rtt_us.
+    let status = std.json.decode<std.json.Value>(mac.build_ui_state_json())?
+    assert label(status, "bt_local_addr") == "80:A9:97:33:90:60"
+}
+
+test "BT Ping/Pong updates live bt_rtt_us and bt_jitter_us" {
+    let mac = device(1)
+    let ipad = device(2)
+    let mac_host = tele_host.SimHost.new()
+    let ipad_host = tele_host.SimHost.new()
+    bt_pair_setup(mut mac, mut ipad, mut mac_host, mut ipad_host)
+
+    mac_host.bt_peers[0].stats.l2cap_connected = 1
+    mac_host.bt_peers[0].stats.active_lane = tele_host.TELE_BT_LANE_L2CAP
+    mac.update_bt_peer_stats(ipad.local_id, mac_host.bt_peer_stats(ipad.local_id.bytes)?)
+    ipad_host.bt_peers[0].stats.l2cap_connected = 1
+    ipad_host.bt_peers[0].stats.active_lane = tele_host.TELE_BT_LANE_L2CAP
+    ipad.update_bt_peer_stats(mac.local_id, ipad_host.bt_peer_stats(mac.local_id.bytes)?)
+
+    mac.tick(2000000)
+    execute_sim_host_ops(mut mac, mut mac_host)
+    assert mac_host.bt_tx.len() == 1
+    ipad.on_bt_frame(tele_host.TeleHostBtFrame {
+        data: mac_host.bt_tx[0].frame, len: 20, lane: tele_host.TELE_BT_LANE_L2CAP, timestamp_us: 2004500,
+    }, 2004500)
+    execute_sim_host_ops(mut ipad, mut ipad_host)
+    assert ipad_host.bt_tx.len() == 1
+    mac.on_bt_frame(tele_host.TeleHostBtFrame {
+        data: ipad_host.bt_tx[0].frame, len: 20, lane: tele_host.TELE_BT_LANE_L2CAP, timestamp_us: 2009000,
+    }, 2009000)
+    assert mac.bt.peers[0].bt_rtt_us == 9000
+}

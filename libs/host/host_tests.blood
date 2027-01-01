@@ -22,6 +22,10 @@ test "host C ABI struct sizes" {
     assert std.mem.size_of<TeleHostAudioStamp>() == 24
     assert std.mem.size_of<TeleHostClipMeta>() == 24
     assert std.mem.size_of<TeleHostUiAction>() == 32
+    assert std.mem.size_of<TeleHostBtLocalInfo>() == 24
+    assert std.mem.size_of<TeleHostBtPeerConfig>() == 24
+    assert std.mem.size_of<TeleHostBtFrame>() == 40
+    assert std.mem.size_of<TeleHostBtPeerStats>() == 24
 }
 
 @target(os: "macos")
@@ -206,6 +210,16 @@ priv fn check_native(h: LiveHost) needs { HostFfi } fails { HostError } {
     assert h.ui_poll_action()? is .None
     assert h.ui_poll_text()? is .None
     h.ui_pump(0)?
+    let bt_info = h.bt_local_info()?
+    assert bt_info.powered == 0
+    let peer_bytes: [u8; 32] = [7u8; 32]
+    h.bt_set_peer(peer_bytes, TeleHostBtPeerConfig { l2cap_psm: TELE_BT_KVM_PSM_DEFAULT, enable_l2cap: 1, enable_ble_gatt: 1 })?
+    let frame_bytes: [u8; 20] = [0xb2u8; 20]
+    assert h.bt_send_frame(peer_bytes, frame_bytes)? == TELE_BT_LANE_NONE
+    let polled_bt = [TeleHostBtFrame {}; 4]
+    assert h.bt_poll_frame(mut polled_bt)? == 0
+    assert h.bt_peer_stats(peer_bytes)?.active_lane == TELE_BT_LANE_NONE
+    h.bt_disconnect_peer(peer_bytes)?
 }
 
 test "path and title codecs" {
