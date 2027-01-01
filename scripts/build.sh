@@ -42,7 +42,7 @@ build_slice() {
   case "$slice" in
     arm64) if [[ $host != arm64 ]]; then args+=(--target aarch64-apple-darwin); fi ;;
     x86_64) if [[ $host != x86_64 ]]; then args+=(--target x86_64-apple-darwin); fi ;;
-    linux-aarch64) args+=(--cpu generic) ;;
+    linux-aarch64) ;;
     linux-armv7-neon)
       if [[ -n ${BLOOD_ARMV7_BIN:-} ]]; then
         compiler=$BLOOD_ARMV7_BIN
@@ -58,7 +58,11 @@ build_slice() {
     return 1
   fi
   stage_bridge "$slice"
-  "$compiler" "${args[@]}"
+  if [[ $slice == linux-aarch64 ]]; then
+    BLOOD_CPU="${BLOOD_CPU:-generic}" "$compiler" "${args[@]}"
+  else
+    "$compiler" "${args[@]}"
+  fi
 }
 
 make_bundle() {
