@@ -430,7 +430,7 @@ test "core macOS platform" {
 @target(os: "linux")
 test "core Linux platform" {
     assert local_os_kind() == tele_proto.OS_LINUX
-    assert local_arch_kind() == tele_proto.ARCH_AMD64 || local_arch_kind() == tele_proto.ARCH_ARMV7
+    assert local_arch_kind() == tele_proto.ARCH_AMD64 || local_arch_kind() == tele_proto.ARCH_AARCH64 || local_arch_kind() == tele_proto.ARCH_ARMV7
 }
 
 test "legacy config fills missing fields and rejects malformed values" {
