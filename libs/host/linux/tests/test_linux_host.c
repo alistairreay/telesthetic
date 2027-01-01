@@ -1,5 +1,13 @@
 #include "../host_linux_internal.h"
+#include <linux/input.h>
 #include <sys/stat.h>
+
+#ifndef REL_WHEEL_HI_RES
+#define REL_WHEEL_HI_RES 0x0b
+#endif
+#ifndef REL_HWHEEL_HI_RES
+#define REL_HWHEEL_HI_RES 0x0c
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #expr); \
@@ -34,11 +42,14 @@ static void displays(uint32_t host) {
     CHECK(tele_host_list_displays(host, d, COUNT(d)) == 1);
     CHECK(d[0].is_primary && d[0].display_id);
     uint32_t primary = d[0].display_id;
-    uint32_t id = tele_host_create_virtual_display(host, 800, 600, 1250, 60000);
+    uint32_t id = tele_host_create_virtual_display(host, 3840, 2160, 1250, 60000);
     CHECK(id && id != primary);
     CHECK(tele_host_list_displays(host, d, COUNT(d)) == 2);
     CHECK(d[1].display_id == id && d[1].is_virtual);
-    CHECK(d[1].width == 800 && d[1].height == 600 && d[1].scale_milli == 1250);
+    CHECK(d[1].width == 3840 && d[1].height == 2160 && d[1].scale_milli == 1250);
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    CHECK(h && h->display_w == 1920 && h->display_h == 1080);
+    tele_linux_host_unlock(h);
     OK(tele_host_destroy_virtual_display(host, id));
     CHECK(tele_host_list_displays(host, d, COUNT(d)) == 1 && d[0].display_id == primary);
     puts("PASS virtual display creation, enumeration and removal");
@@ -67,22 +78,227 @@ static void input(uint32_t host) {
         {.kind=TELE_IN_BUTTON, .code=1, .value=1},
         {.kind=TELE_IN_POINTER_MOTION, .dx=-4, .dy=8}
     };
+    OK(tele_host_input_set_capture(host, 1, 3 | TELE_CAPTURE_SUPPRESS));
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    CHECK(h && h->barrier_edge_mask == 3 && h->input_suppressed == 1);
+    tele_linux_host_unlock(h);
     OK(tele_host_input_set_capture(host, 1, 3));
+    h = tele_linux_host_lock(host);
+    CHECK(h && h->barrier_edge_mask == 3 && h->input_suppressed == 0);
+    tele_linux_host_unlock(h);
     for (size_t i = 0; i < COUNT(in); ++i) OK(tele_host_input_inject(host, &in[i]));
+    TeleHostInputEvent abs_ev = {.kind=TELE_IN_POINTER_ABS, .x=512, .y=384, .target_id=1};
+    OK(tele_host_input_inject(host, &abs_ev));
     OK(tele_host_input_release_all(host));
-    CHECK(tele_host_input_poll(host, events, COUNT(events)) == 5);
+    CHECK(tele_host_input_poll(host, events, COUNT(events)) == 6);
     for (size_t i = 0; i < COUNT(in); ++i) {
         CHECK(events[i].kind == in[i].kind && events[i].value == in[i].value);
         CHECK(events[i].timestamp_us && events[i].code == in[i].code);
     }
     CHECK(events[2].dx == -4 && events[2].dy == 8);
-    CHECK(events[3].kind == TELE_IN_KEY && events[3].code == 65 && !events[3].value);
-    CHECK(events[4].kind == TELE_IN_BUTTON && events[4].code == 1 && !events[4].value);
+    CHECK(events[3].kind == TELE_IN_POINTER_ABS && events[3].x == 512 && events[3].y == 384);
+    CHECK(events[4].kind == TELE_IN_KEY && events[4].code == 65 && !events[4].value);
+    CHECK(events[5].kind == TELE_IN_BUTTON && events[5].code == 1 && !events[5].value);
     OK(tele_host_input_release_all(host));
     CHECK(!tele_host_input_poll(host, events, COUNT(events)));
     OK(tele_host_cursor_warp(host, 88, 99, 1));
     OK(tele_host_input_set_capture(host, 0, 0));
-    puts("PASS capture, injection, release, poll and warp");
+    puts("PASS capture, suppression, EV_ABS, injection, release, poll and warp");
+}
+
+static int g_xwarp_calls;
+static int fake_xwarp(Display *d, Xid s, Xid dst, int sx, int sy, unsigned sw, unsigned sh, int x, int y) {
+    (void)d; (void)s; (void)dst; (void)sx; (void)sy; (void)sw; (void)sh; (void)x; (void)y;
+    return ++g_xwarp_calls;
+}
+
+static size_t drain_evdev(int fd, struct input_event *out, size_t cap) {
+    size_t n = 0;
+    while (n < cap && read(fd, &out[n], sizeof(out[n])) == (ssize_t)sizeof(out[n])) ++n;
+    return n;
+}
+
+static void uinput_key_scroll_and_warp(uint32_t host) {
+    int fds[2];
+    CHECK(!pipe(fds));
+    CHECK(!fcntl(fds[0], F_SETFL, O_NONBLOCK));
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    CHECK(h && h->last_abs_x == 0 && h->last_abs_y == 0);
+    h->headless = 0;
+    h->uinput_ready = 1;
+    h->uinput_fd = fds[1];
+    h->session = TELE_SESSION_WAYLAND;
+    h->x11.d = (Display *)(uintptr_t)1;
+    h->x11.warp = fake_xwarp;
+    h->display_x = 0; h->display_y = 0; h->display_w = 1024; h->display_h = 768;
+    tele_linux_host_unlock(h);
+
+    struct input_event evs[16];
+    // P0-2: KeyUp carrying high modifier flags (Shift=0x00020000, Arrow NumPad+Fn=0x00A00000) must release!
+    const struct { uint32_t code, mods; } cases[] = {{30, 0x00020000u}, {105, 0x00A00000u}};
+    for (size_t i = 0; i < COUNT(cases); ++i) {
+        TeleHostInputEvent dn = {.kind=TELE_IN_KEY, .code=cases[i].code, .value=cases[i].mods | 1u};
+        TeleHostInputEvent up = {.kind=TELE_IN_KEY, .code=cases[i].code, .value=cases[i].mods};
+        OK(tele_host_input_inject(host, &dn));
+        h = tele_linux_host_lock(host);
+        CHECK((h->pressed_keys[cases[i].code / 64] >> (cases[i].code % 64)) & 1u);
+        tele_linux_host_unlock(h);
+        size_t n = drain_evdev(fds[0], evs, COUNT(evs));
+        CHECK(n == 2 && evs[0].type == EV_KEY && evs[0].code == cases[i].code && evs[0].value == 1);
+        OK(tele_host_input_inject(host, &up));
+        h = tele_linux_host_lock(host);
+        CHECK(!((h->pressed_keys[cases[i].code / 64] >> (cases[i].code % 64)) & 1u));
+        tele_linux_host_unlock(h);
+        n = drain_evdev(fds[0], evs, COUNT(evs));
+        CHECK(n == 2 && evs[0].type == EV_KEY && evs[0].code == cases[i].code && evs[0].value == 0);
+    }
+
+    // P0-4: Hi-res v120 scroll + legacy detent threshold + horizontal sign inversion.
+    TeleHostInputEvent sv = {.kind=TELE_IN_SCROLL, .y=10 * 256};
+    OK(tele_host_input_inject(host, &sv));
+    size_t n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 2 && evs[0].type == EV_REL && evs[0].code == REL_WHEEL_HI_RES && evs[0].value == 60);
+    OK(tele_host_input_inject(host, &sv));
+    n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 3 && evs[0].code == REL_WHEEL_HI_RES && evs[0].value == 60 &&
+          evs[1].code == REL_WHEEL && evs[1].value == 1);
+    TeleHostInputEvent sh = {.kind=TELE_IN_SCROLL, .x=10 * 256};
+    OK(tele_host_input_inject(host, &sh));
+    n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 2 && evs[0].type == EV_REL && evs[0].code == REL_HWHEEL_HI_RES && evs[0].value == -60);
+    OK(tele_host_input_inject(host, &sh));
+    n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 3 && evs[0].code == REL_HWHEEL_HI_RES && evs[0].value == -60 &&
+          evs[1].code == REL_HWHEEL && evs[1].value == -1);
+    TeleHostInputEvent stiny = {.kind=TELE_IN_SCROLL, .y=128};
+    OK(tele_host_input_inject(host, &stiny));
+    n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 2 && evs[0].code == REL_WHEEL_HI_RES && evs[0].value == 3);
+    OK(tele_host_input_release_all(host));
+    h = tele_linux_host_lock(host);
+    CHECK(!h->scroll_v_acc && !h->scroll_h_acc && !h->scroll_v_detent && !h->scroll_h_detent);
+    tele_linux_host_unlock(h);
+
+    // P1-4: Wayland+XWayland must use uinput (not XWarpPointer) and nudge initial (0,0) warp.
+    g_xwarp_calls = 0;
+    OK(tele_host_cursor_warp(host, 0, 0, 1));
+    CHECK(g_xwarp_calls == 0);
+    n = drain_evdev(fds[0], evs, COUNT(evs));
+    CHECK(n == 5 && evs[0].type == EV_ABS && evs[0].code == ABS_X && evs[0].value == 1 &&
+          evs[2].code == ABS_X && evs[2].value == 0 && evs[3].code == ABS_Y && evs[3].value == 0);
+
+    h = tele_linux_host_lock(host);
+    h->headless = 1; h->uinput_ready = 0; h->uinput_fd = -1;
+    h->session = TELE_SESSION_HEADLESS; h->x11.d = NULL; h->x11.warp = NULL;
+    tele_linux_host_unlock(h);
+    CHECK(!close(fds[0]) && !close(fds[1]));
+    puts("PASS uinput modifier KeyUp, hi-res scroll, horizontal sign, and Wayland warp");
+}
+
+static void check_chord(int rfd, unsigned mod, unsigned key) {
+    struct input_event evs[16];
+    size_t n = drain_evdev(rfd, evs, COUNT(evs));
+    if (mod) {
+        CHECK(n == 8);
+        CHECK(evs[0].type == EV_KEY && evs[0].code == mod && evs[0].value == 1);
+        CHECK(evs[1].type == EV_SYN && evs[1].code == SYN_REPORT);
+        CHECK(evs[2].type == EV_KEY && evs[2].code == key && evs[2].value == 1);
+        CHECK(evs[3].type == EV_SYN && evs[3].code == SYN_REPORT);
+        CHECK(evs[4].type == EV_KEY && evs[4].code == key && evs[4].value == 0);
+        CHECK(evs[5].type == EV_SYN && evs[5].code == SYN_REPORT);
+        CHECK(evs[6].type == EV_KEY && evs[6].code == mod && evs[6].value == 0);
+        CHECK(evs[7].type == EV_SYN && evs[7].code == SYN_REPORT);
+    } else {
+        CHECK(n == 4);
+        CHECK(evs[0].type == EV_KEY && evs[0].code == key && evs[0].value == 1);
+        CHECK(evs[1].type == EV_SYN && evs[1].code == SYN_REPORT);
+        CHECK(evs[2].type == EV_KEY && evs[2].code == key && evs[2].value == 0);
+        CHECK(evs[3].type == EV_SYN && evs[3].code == SYN_REPORT);
+    }
+}
+
+static void uinput_gestures(uint32_t host) {
+    int fds[2];
+    CHECK(!pipe(fds));
+    CHECK(!fcntl(fds[0], F_SETFL, O_NONBLOCK));
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    h->headless = 0; h->uinput_ready = 1; h->uinput_fd = fds[1];
+    tele_linux_host_unlock(h);
+
+    const struct { int32_t dx, dy; uint32_t phase; unsigned mod, key; } swipes[] = {
+        {0, 256, 8, KEY_LEFTMETA, KEY_TAB},        /* Swipe Up -> Super+Tab */
+        {0, -256, 8, 0, KEY_ESC},                  /* Swipe Down -> Esc */
+        {-256, 0, 8, KEY_LEFTMETA, KEY_RIGHTBRACE},/* Swipe Left -> Super+] */
+        {256, 0, 8, KEY_LEFTMETA, KEY_LEFTBRACE},  /* Swipe Right -> Super+[ */
+        {0, 512, 2, KEY_LEFTMETA, KEY_TAB},        /* PHASE_END (2) also accepted */
+        {-512, 0, 0, KEY_LEFTMETA, KEY_RIGHTBRACE},/* Discrete (0) also accepted */
+    };
+    for (size_t i = 0; i < COUNT(swipes); ++i) {
+        TeleHostInputEvent g = {.kind=TELE_IN_GESTURE, .code=31, .value=swipes[i].phase,
+                                .dx=swipes[i].dx, .dy=swipes[i].dy};
+        OK(tele_host_input_inject(host, &g));
+        check_chord(fds[0], swipes[i].mod, swipes[i].key);
+    }
+    const TeleHostInputEvent noops[] = {
+        {.kind=TELE_IN_GESTURE, .code=30, .value=8, .dx=128},  /* Magnify */
+        {.kind=TELE_IN_GESTURE, .code=18, .value=8, .dx=128},  /* Rotate */
+        {.kind=TELE_IN_GESTURE, .code=29, .value=8, .dy=128},  /* Generic Gesture */
+        {.kind=TELE_IN_GESTURE, .code=31, .value=1, .dy=256},  /* Swipe Began */
+        {.kind=TELE_IN_GESTURE, .code=31, .value=4, .dy=256},  /* Swipe Changed */
+        {.kind=TELE_IN_GESTURE, .code=31, .value=16, .dy=256}, /* Swipe Cancelled */
+        {.kind=TELE_IN_GESTURE, .code=31, .value=8, .dx=0, .dy=0}, /* Zero delta */
+    };
+    struct input_event evs[8];
+    for (size_t i = 0; i < COUNT(noops); ++i) {
+        OK(tele_host_input_inject(host, &noops[i]));
+        CHECK(drain_evdev(fds[0], evs, COUNT(evs)) == 0);
+    }
+    h = tele_linux_host_lock(host);
+    h->headless = 1; h->uinput_ready = 0; h->uinput_fd = -1;
+    tele_linux_host_unlock(h);
+    CHECK(!close(fds[0]) && !close(fds[1]));
+    puts("PASS uinput TELE_IN_GESTURE swipe chords and clean no-ops");
+}
+
+static int g_pcm_open_mode = -1;
+static int mock_pcm_open(struct _snd_pcm **p, const char *name, int stream, int mode) {
+    (void)name; (void)stream;
+    g_pcm_open_mode = mode;
+    *p = (struct _snd_pcm *)(uintptr_t)1;
+    return 0;
+}
+static int mock_pcm_close(struct _snd_pcm *p) { (void)p; return 0; }
+static int mock_pcm_params(struct _snd_pcm *p, int a, int b, unsigned c, unsigned d, int e, unsigned f) {
+    (void)p; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0;
+}
+static int mock_pcm_prepare(struct _snd_pcm *p) { (void)p; return 0; }
+static int mock_pcm_recover(struct _snd_pcm *p, int err, int silent) { (void)p; (void)err; (void)silent; return -1; }
+static long mock_pcm_readi(struct _snd_pcm *p, void *buf, unsigned long n) {
+    (void)p; (void)buf; (void)n; return -EAGAIN;
+}
+static long mock_pcm_writei(struct _snd_pcm *p, const void *buf, unsigned long n) {
+    (void)p; (void)buf; return (long)n;
+}
+
+static void alsa_nonblock_rx(uint32_t host) {
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    h->headless = 0;
+    h->pcm_open = mock_pcm_open; h->pcm_close = mock_pcm_close;
+    h->pcm_params = mock_pcm_params; h->pcm_prepare = mock_pcm_prepare;
+    h->pcm_recover = mock_pcm_recover; h->pcm_readi = mock_pcm_readi;
+    h->pcm_writei = mock_pcm_writei;
+    tele_linux_host_unlock(h);
+    float stereo[128];
+    TeleHostAudioStamp stamp = {0};
+    g_pcm_open_mode = -1;
+    CHECK(tele_host_audio_ultrasonic_rx(host, stereo, 64, &stamp) == 0);
+    CHECK(g_pcm_open_mode == 1 && stamp.frames == 0 && stamp.channels == 2);
+    h = tele_linux_host_lock(host);
+    h->pcm_in = NULL; h->headless = 1;
+    h->pcm_open = NULL; h->pcm_close = NULL; h->pcm_params = NULL;
+    h->pcm_prepare = NULL; h->pcm_recover = NULL; h->pcm_readi = NULL; h->pcm_writei = NULL;
+    tele_linux_host_unlock(h);
+    puts("PASS ALSA SND_PCM_NONBLOCK capture returns 0 on -EAGAIN");
 }
 
 enum { W=37, H=19, SRC=W*4+7, DST=W*4+13 };
@@ -164,8 +380,18 @@ static void sensors(void) {
     OK(tele_host_sensor_read(host, &s));
     CHECK(!s.valid_mask && s.lid_angle_deg == -1 && !s.accel_x && !s.gyro_x);
     OK(tele_host_shutdown(host));
-    CHECK(!close(fd) && !rmdir(dir) && !rmdir(root) && !unsetenv("TELE_LINUX_IIO_ROOT"));
-    puts("PASS synthetic IIO accelerometer, gyro, lid, offsets and removal");
+    CHECK(!close(fd) && !rmdir(dir));
+    /* Empty IIO root caches has_iio = 0 so sensor_read skips directory scanning. */
+    uint32_t empty_host = tele_host_init(1);
+    CHECK(empty_host && !(tele_host_capabilities(empty_host) & TELE_CAP_IMU_SENSOR));
+    TeleLinuxHost *eh = tele_linux_host_lock(empty_host);
+    CHECK(eh && eh->has_iio == 0);
+    tele_linux_host_unlock(eh);
+    OK(tele_host_sensor_read(empty_host, &s));
+    CHECK(!s.valid_mask && s.lid_angle_deg == -1);
+    OK(tele_host_shutdown(empty_host));
+    CHECK(!rmdir(root) && !unsetenv("TELE_LINUX_IIO_ROOT"));
+    puts("PASS synthetic IIO accelerometer, gyro, lid, offsets, removal and cached empty root");
 }
 
 static void audio(uint32_t host) {
@@ -415,10 +641,13 @@ int main(void) {
     displays(host);
     windows(host);
     input(host);
+    uinput_key_scroll_and_warp(host);
+    uinput_gestures(host);
     blit();
     video(host);
     sensors();
     audio(host);
+    alsa_nonblock_rx(host);
     sharing(host);
     ui(host);
     text_actions(host);

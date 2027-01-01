@@ -2,6 +2,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/message.h>
+#include <stdatomic.h>
 
 @interface TeleDisplay : NSObject {
   @public
@@ -18,10 +19,19 @@
     NSMutableDictionary<NSNumber *, TeleDisplay *> *virtuals;
     NSMutableDictionary<NSNumber *, TeleStream *> *streams;
     uint32_t nextDisplay, nextStream;
+    _Atomic int dirty;
+    BOOL reconfigRegistered;
 }
 @end
 @implementation TeleDisplays
 @end
+
+static void displayReconfigCb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *ctx) {
+    (void)display;
+    if (flags & kCGDisplayBeginConfigurationFlag) return;
+    TeleDisplays *d = (__bridge TeleDisplays *)ctx;
+    if (d) atomic_store_explicit(&d->dirty, 1, memory_order_release);
+}
 
 void tele_mac_display_init(TeleMacHost *h) {
     TeleDisplays *d = [TeleDisplays new];
@@ -29,6 +39,10 @@ void tele_mac_display_init(TeleMacHost *h) {
     d->streams = [NSMutableDictionary dictionary];
     d->nextDisplay = 0x7E1E0001u;
     d->nextStream = 1;
+    atomic_init(&d->dirty, 0);
+    if (!h->headless &&
+        CGDisplayRegisterReconfigurationCallback(displayReconfigCb, (__bridge void *)d) == kCGErrorSuccess)
+        d->reconfigRegistered = YES;
     h->display = d;
 }
 
@@ -65,14 +79,19 @@ static BOOL hardwareEncoder(void) {
 
 uint32_t tele_mac_display_caps(TeleMacHost *h) {
     if (h->headless) return TELE_CAP_VIRTUAL_DISPLAY;
-    uint32_t caps = virtualAvailable() ? TELE_CAP_VIRTUAL_DISPLAY : 0;
+    static uint32_t staticCaps = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (virtualAvailable()) staticCaps |= TELE_CAP_VIRTUAL_DISPLAY;
+        if (hardwareEncoder()) staticCaps |= TELE_CAP_HW_VIDEO_ENC;
+        if (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) ||
+            VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+            staticCaps |= TELE_CAP_HW_VIDEO_DEC;
+    });
+    uint32_t caps = staticCaps;
     if (@available(macOS 12.3, *)) {
         if (CGPreflightScreenCaptureAccess()) caps |= TELE_CAP_SCREEN_CAPTURE | TELE_CAP_WINDOW_CAPTURE;
     }
-    if (hardwareEncoder()) caps |= TELE_CAP_HW_VIDEO_ENC;
-    if (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) ||
-        VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
-        caps |= TELE_CAP_HW_VIDEO_DEC;
     return caps;
 }
 
@@ -83,6 +102,7 @@ int32_t tele_host_list_displays(uint32_t handle, TeleHostDisplayInfo *out, size_
     TeleDisplays *d = h->display;
     @autoreleasepool {
         @synchronized(d) {
+            atomic_store_explicit(&d->dirty, 0, memory_order_relaxed);
             CGDirectDisplayID ids[128];
             uint32_t n = 0;
             if (CGGetActiveDisplayList(MIN(cap, 128), ids, &n)) {
@@ -509,6 +529,10 @@ int32_t tele_host_stream_stop_capture(uint32_t handle, uint32_t sid) {
 }
 
 void tele_mac_display_shutdown(TeleMacHost *h) {
+    if (h->display && h->display->reconfigRegistered) {
+        CGDisplayRemoveReconfigurationCallback(displayReconfigCb, (__bridge void *)h->display);
+        h->display->reconfigRegistered = NO;
+    }
     for (TeleStream *s in h->display->streams.allValues)
         [s stop];
     h->display = nil;

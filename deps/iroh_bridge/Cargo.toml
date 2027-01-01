@@ -13,3 +13,4 @@ iroh-ble-transport = "0.6.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
 bytes = "1"
 futures-lite = "2"
+libc = "0.2"

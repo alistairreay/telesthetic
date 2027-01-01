@@ -8,8 +8,16 @@ pub linear struct LiveDaemon {
     pub host: tele_host.LiveHost
     priv home: str
     priv last_stats: u64 = 0
+    priv last_displays: u64 = 0
     priv last_ctl: u64 = 0
+    priv last_sensor: u64 = 0
+    priv last_clip: u64 = 0
+    priv last_drag: u64 = 0
+    priv last_motion: u64 = 0
+    priv mouse_buttons: u32 = 0
+    priv last_stats_sig: u64 = 0
     priv clip_gen: u64 = 0
+    priv input_buf: Vec<tele_host.TeleHostInputEvent> = []
     priv frame: Vec<u8> = []
     priv audio: Vec<f32> = []
     priv samples: Vec<f32> = []
@@ -47,29 +55,24 @@ pub fn LiveDaemon.start(config: AppConfig) -> LiveDaemon
     let .Ok(exists) = try std.sys.Fs.exists("${home}/config.json") else { fail CoreError.Storage }
     if !exists && (try save_config(resolved)).is_err() { fail CoreError.Storage }
     let secret_key = load_identity(home)?
+    // Init native host (NSApplication/AppKit on macOS) BEFORE Iroh BLE so CoreBluetooth starts cleanly.
+    let .Ok(host) = try tele_host.LiveHost.init(config.headless) else { fail CoreError.Host }
     let cfg = tele_net.EndpointConfig { secret_key, enable_ble: config.enable_ble, enable_mdns: config.enable_mdns,
         enable_relay: config.enable_relay, udp_port: config.udp_port, max_datagram_bytes: 1200 }
-    let .Ok(endpoint) = try tele_net.IrohEndpoint.create(cfg) else { fail CoreError.Network }
+    let .Ok(endpoint) = try tele_net.IrohEndpoint.create(cfg) else { host.close_quiet(); fail CoreError.Network }
     let keys = endpoint.identity()
     if secret_key.is_none() && (try save_identity(home, keys.secret_key)).is_err() {
-        endpoint.close_quiet()
-        fail CoreError.Identity
+        host.close_quiet(); endpoint.close_quiet(); fail CoreError.Identity
     }
     let .Ok(coord) = try restore_coordinator(resolved, keys.public_key) else {
-        endpoint.close_quiet()
-        fail CoreError.Storage
+        host.close_quiet(); endpoint.close_quiet(); fail CoreError.Storage
     }
     let .Ok(bytes) = try std.sys.Random.bytes(12) else {
-        endpoint.close_quiet()
-        fail CoreError.Identity
+        host.close_quiet(); endpoint.close_quiet(); fail CoreError.Identity
     }
     coord.local_ticket = (try endpoint.export_ticket()).ok() ?? ""
     coord.nonce = std.bytes.load_u64_le(bytes, 0)
     coord.serial = std.bytes.load_u32_le(bytes, 8) & 2147483647
-    let .Ok(host) = try tele_host.LiveHost.init(config.headless) else {
-        endpoint.close_quiet()
-        fail CoreError.Host
-    }
     coord.host_caps = host.capabilities()
     for n in mut coord.layout.peers {
         if n.peer_key == keys.public_key.to_hex() {
@@ -79,11 +82,13 @@ pub fn LiveDaemon.start(config: AppConfig) -> LiveDaemon
     }
     let rects = detected_displays(host)
     if rects.len() > 0 { let _ = tele_layout.set_peer_displays(mut coord.layout, keys.public_key.to_hex(), move rects) }
+    coord.seed_local_cursor()
     coord.ble_status = (try endpoint.ble_status()).ok() ?? tele_net.BleStatus.Error
     coord.changed()
     let clock = (try host.read_clock()).ok()
     let clip_gen: u64 = if clock is .Some(t) { t.clipboard_gen } else { 0 }
-    LiveDaemon { coord, endpoint, host, home, clip_gen, last_ctl: std.sys.Clock.now() / 1000 }
+    let now_us = std.sys.Clock.now() / 1000
+    LiveDaemon { coord, endpoint, host, home, clip_gen, last_ctl: now_us, last_displays: now_us }
 }
 
 priv fn perform(mut c: Coordinator, h: tele_host.LiveHost, op: HostOp)
@@ -246,14 +251,18 @@ pub fn Coordinator.on_net_event(mut c: Coordinator, event: tele_net.NetEvent, no
             let name = (try std.bytes.to_str(payload)).ok() ?? peer_id.short_hex()
             c.discovery.observe(peer_id, name, source, rssi_dbm, now)
             if source == .Ble { c.on_ble(peer_id, rssi_dbm, now) }
+            c.on_peer_discovered_reconnect(peer_id, now)
         },
         .PeerConnected { peer_id, .. } => {
+            c.reset_pointer_seq(peer_id)
+            c.reconnect.reset(peer_id)
             c.control(peer_id, .Hello { proto_ver: 1, caps: 0, name: c.config.device_name.clone(),
                 os_kind: local_os_kind(), arch_kind: local_arch_kind(), nonce: now })
             if c.trust.is_trusted(peer_id) {
                 let _ = tele_layout.set_peer_online(mut c.layout, peer_id.to_hex(), true)
                 c.announce(peer_id)
                 c.capture()
+                c.schedule_locate(peer_id, now, false)
             }
         },
         .PeerDisconnected { peer_id, .. } => c.disconnect(peer_id, now),
@@ -302,25 +311,56 @@ priv fn LiveDaemon.persist(mut d: LiveDaemon, op: FsOp) needs { std.sys.Fs, std.
     }
 }
 
+priv fn coalesce_host_injections(mut ops: Vec<HostOp>) {
+    if ops.len() < 2 { return }
+    let keep: u64 = 1
+    for i in 1..ops.len() {
+        let merged = false
+        if ops[i] is .Inject(next) && ops[keep - 1] is .Inject(prev) {
+            if next.kind == tele_host.TELE_IN_POINTER_ABS && prev.kind == tele_host.TELE_IN_POINTER_ABS && next.target_id == prev.target_id {
+                ops[keep - 1] = .Inject(next)
+                merged = true
+            } else if next.kind == tele_host.TELE_IN_POINTER_MOTION && prev.kind == tele_host.TELE_IN_POINTER_MOTION && next.target_id == prev.target_id {
+                ops[keep - 1] = .Inject(tele_host.TeleHostInputEvent { dx: prev.dx.saturating_add(next.dx), dy: prev.dy.saturating_add(next.dy), ..next })
+                merged = true
+            }
+        }
+        if !merged {
+            if keep != i {
+                let item = std.mem.replace(mut ops[i], .ReleaseAllInput)
+                ops[keep] = move item
+            }
+            keep += 1
+        }
+    }
+    ops.truncate(keep)
+}
+
+priv fn LiveDaemon.flush_host(mut d: LiveDaemon) needs { tele_host.HostFfi } {
+    while d.coord.host_ops.len() > 0 {
+        let ops = std.mem.replace(mut d.coord.host_ops, [])
+        coalesce_host_injections(mut ops)
+        for op in ops {
+            if op is .TransmitUltrasonic(_) {
+                if d.coord.config.headless || d.coord.ranging.is_none() || d.coord.owner != .Local { continue }
+                let prime = Vec.filled<f32>(2, 0.0)
+                if (try d.host.audio_ultrasonic_rx(mut prime)).is_err() {}
+            }
+            if (try perform(mut d.coord, d.host, op)).is_err() { host_failure(mut d.coord, op) }
+        }
+    }
+}
+
 priv fn LiveDaemon.flush(mut d: LiveDaemon)
     needs { std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+    d.flush_host()
     let saves = std.mem.replace(mut d.coord.fs_ops, [])
     for op in saves {
         if (try d.persist(op)).is_err() {
             if op is .SaveTrust | .SaveLayout | .SaveConfig { d.coord.fs_ops.push(op.clone()) }
         }
     }
-    while d.coord.host_ops.len() > 0 {
-        let ops = std.mem.replace(mut d.coord.host_ops, [])
-        for op in ops {
-            if op is .TransmitUltrasonic(_) {
-                if d.coord.config.headless || d.coord.ranging.is_none() { continue }
-                if d.audio.is_empty() { d.audio = Vec.filled<f32>(16384, 0.0) }
-                if (try d.host.audio_ultrasonic_rx(mut d.audio)).is_err() { continue }
-            }
-            if (try perform(mut d.coord, d.host, op)).is_err() { host_failure(mut d.coord, op) }
-        }
-    }
+    d.flush_host()
     for _ in 0..2 {
         if d.coord.net_ops.is_empty() { break }
         let sends = std.mem.replace(mut d.coord.net_ops, [])
@@ -334,6 +374,7 @@ priv fn LiveDaemon.flush(mut d: LiveDaemon)
             }
         }
     }
+    d.flush_host()
     if d.coord.dirty {
         let state = d.coord.build_ui_state_json()
         d.coord.dirty = (try atomic_write("${d.home}/state.json", state)).is_err()
@@ -356,24 +397,58 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
         let .Ok(.Some((meta, text))) = try d.host.ui_poll_text() else { break }
         d.coord.on_ui_text_action(meta, text, now)
     }
-    let events = Vec.filled<tele_host.TeleHostInputEvent>(128, tele_host.TeleHostInputEvent {})
-    if (try d.host.input_poll(mut events)) is .Ok(count) {
-        if count > 0 {
-            d.coord.drag = (try d.host.active_drag_window()).ok() ?? .None
-            if d.coord.config.file_dnd_enabled {
-                d.coord.drag_files = (try d.host.dnd_active_files()).ok() ?? Vec.new<str>()
+    if d.input_buf.is_empty() {
+        d.input_buf = Vec.filled<tele_host.TeleHostInputEvent>(128, tele_host.TeleHostInputEvent {})
+    }
+    if (try d.host.input_poll(mut d.input_buf)) is .Ok(count) {
+        let n = count.to_u64()
+        let i: u64 = 0
+        while i < n {
+            let ev = d.input_buf[i]
+            ev.timestamp_us = now
+            if ev.kind == tele_host.TELE_IN_BUTTON && ev.code < 32 {
+                let bit = 1u32 << ev.code
+                if ev.value != 0 { d.mouse_buttons = d.mouse_buttons | bit }
+                else { d.mouse_buttons = d.mouse_buttons & (4294967295u32 ^ bit) }
             }
-        }
-        for i in 0..count.to_u64() {
-            events[i].timestamp_us = now
-            d.coord.on_local_input(events[i])
+            if ev.kind == tele_host.TELE_IN_POINTER_MOTION { d.last_motion = now }
+            // Coalesce consecutive relative motion events while controlling a remote peer.
+            if ev.kind == tele_host.TELE_IN_POINTER_MOTION && ev.target_id == 0 && d.coord.owner is .RemoteControlling { .. } {
+                while i + 1 < n {
+                    let next = d.input_buf[i + 1]
+                    if next.kind != tele_host.TELE_IN_POINTER_MOTION || next.target_id != 0 { break }
+                    ev.dx = ev.dx.saturating_add(next.dx)
+                    ev.dy = ev.dy.saturating_add(next.dy)
+                    ev.x = next.x
+                    ev.y = next.y
+                    i += 1
+                }
+            }
+            if d.coord.owner == .Local && d.mouse_buttons != 0 && now.saturating_sub(d.last_drag) >= 50000 {
+                d.last_drag = now
+                d.coord.drag = (try d.host.active_drag_window()).ok() ?? .None
+                if d.coord.config.file_dnd_enabled {
+                    d.coord.drag_files = (try d.host.dnd_active_files()).ok() ?? Vec.new<str>()
+                }
+            } else if d.mouse_buttons == 0 {
+                d.coord.drag = .None
+                if !d.coord.drag_files.is_empty() { d.coord.drag_files.clear() }
+            }
+            let was_remote = d.coord.owner is .RemoteControlling { .. }
+            d.coord.on_local_input(ev)
+            if (d.coord.owner is .RemoteControlling { .. }) != was_remote { d.flush_host() }
+            i += 1
         }
     }
-    if (try d.host.sensor_read()) is .Ok(sample) {
-        d.coord.on_sensor(tele_host.TeleHostSensorSample { timestamp_us: now, ..sample })
+    if d.coord.owner == .Local && (d.coord.host_caps & tele_host.TELE_CAP_IMU_SENSOR) != 0 &&
+        d.coord.has_auto_spatial_peer() && now.saturating_sub(d.last_sensor) >= 100000 {
+        d.last_sensor = now
+        if (try d.host.sensor_read()) is .Ok(sample) {
+            d.coord.on_sensor(tele_host.TeleHostSensorSample { timestamp_us: now, ..sample })
+        }
     }
-    if !d.coord.config.headless && d.coord.ranging.is_some() {
-        if d.audio.is_empty() { d.audio = Vec.filled<f32>(16384, 0.0) }
+    if d.coord.owner == .Local && !d.coord.config.headless && d.coord.ranging.is_some() {
+        if d.audio.is_empty() { d.audio = Vec.filled<f32>(4608, 0.0) }
         if (try d.host.audio_ultrasonic_rx(mut d.audio)) is .Ok(rx) {
             if rx.frames > 0 {
                 if d.samples.is_empty() { d.stamp = rx.stamp.timestamp_us }
@@ -388,7 +463,9 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
             }
         }
     } else { d.samples = [] }
-    if d.coord.config.clipboard_enabled {
+    if d.coord.config.clipboard_enabled && now.saturating_sub(d.last_clip) >= 250000 &&
+        now.saturating_sub(d.last_motion) >= 100000 {
+        d.last_clip = now
         if (try d.host.read_clock()) is .Ok(clock) {
             if clock.clipboard_gen != d.clip_gen {
                 if (try d.host.clipboard_read()) is .Ok(snapshot) {
@@ -419,44 +496,77 @@ priv fn LiveDaemon.refresh_ticket(mut d: LiveDaemon) -> str needs { tele_net.Iro
     ticket
 }
 
+@overflow(wrap)
 priv fn LiveDaemon.stats(mut d: LiveDaemon, now: u64) needs { tele_net.IrohFfi, tele_host.HostFfi } {
     let _ = d.refresh_ticket()
-    if needs_onboarding(d.coord.config) {
+    if !(d.coord.owner is .RemoteControlling { .. }) {
         let caps = d.host.capabilities()
-        if caps != d.coord.host_caps { d.coord.dirty = true }
-        d.coord.host_caps = caps
+        if caps != d.coord.host_caps {
+            d.coord.host_caps = caps
+            d.coord.capture()
+            d.coord.dirty = true
+        }
+    }
+    if !d.coord.config.headless && d.coord.owner == .Local && now.saturating_sub(d.last_displays) >= 2000000 {
+        d.last_displays = now
+        let rects = detected_displays(d.host)
+        if rects.len() > 0 { let _ = d.coord.update_local_displays(move rects) }
     }
     d.coord.discovery.prune(now, 30000000)
+    let sig: u64 = 14695981039346656037
     for p in d.coord.trust.peers_view() {
         if (try d.endpoint.peer_stats(p.peer_id)) is .Ok(stats) {
-            let _ = d.coord.paths.update(stats, now)
+            let h = d.coord.paths.update(stats, now)
+            sig = (sig ^ h.path_mask.to_u64() ^ (h.quality_score.to_u64() << 8) ^ ((h.rtt_us / 1000).to_u64() << 16)) * 1099511628211
             if stats.ble_rssi_dbm < 0 && stats.ble_rssi_dbm > -127 {
                 d.coord.on_ble(p.peer_id, stats.ble_rssi_dbm, now)
             }
             if stats.connected {
+                d.coord.reconnect.reset(p.peer_id)
                 d.coord.send(p.peer_id, .Heartbeat { tx_us: now, echo_us: 0, ble_rssi_dbm: stats.ble_rssi_dbm,
                     path_mask: (stats.path_mask & 255).to_u8() }, now)
+            } else {
+                let _ = d.coord.maybe_reconnect_peer(p.peer_id, now)
             }
+        } else {
+            let _ = d.coord.maybe_reconnect_peer(p.peer_id, now)
         }
+    }
+    if sig != d.last_stats_sig {
+        d.last_stats_sig = sig
+        if d.coord.owner == .Local { d.coord.dirty = true }
     }
     d.coord.refresh_away()
     d.last_stats = now
 }
 
-pub fn LiveDaemon.step(mut d: LiveDaemon, timeout_ms: u32) -> bool
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+priv fn LiveDaemon.drain_net(mut d: LiveDaemon, first_timeout_ms: u32)
+    needs { std.sys.Clock, std.sys.Random, tele_net.IrohFfi } {
     for i in 0..256 {
-        let timeout: u32 = if i == 0 { timeout_ms } else { 0 }
+        let timeout: u32 = if i == 0 { first_timeout_ms } else { 0 }
         let .Ok(.Some(event)) = try d.endpoint.poll_event(timeout) else { break }
         if event is .StreamData { .. } && d.coord.pending.is_none() {
             if (try std.sys.Random.bytes(8)) is .Ok(bytes) { d.coord.nonce = std.bytes.load_u64_le(bytes, 0) }
         }
         d.coord.on_net_event(event, std.sys.Clock.now() / 1000)
     }
+}
+
+pub fn LiveDaemon.step(mut d: LiveDaemon, timeout_ms: u32) -> bool
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+    if d.coord.owner is .RemoteControlling { .. } {
+        d.drain_net(0)
+        let now0 = std.sys.Clock.now() / 1000
+        d.poll_host(now0)
+        d.flush()
+        d.drain_net(timeout_ms)
+    } else {
+        d.drain_net(timeout_ms)
+        d.poll_host(std.sys.Clock.now() / 1000)
+    }
     let now = std.sys.Clock.now() / 1000
-    d.poll_host(now)
     if now.saturating_sub(d.last_stats) >= 1000000 { d.stats(now) }
-    if now.saturating_sub(d.last_ctl) >= 50000 {
+    if now.saturating_sub(d.last_ctl) >= 25000 {
         d.last_ctl = now
         d.poll_ctl(now)
     }
@@ -465,9 +575,16 @@ pub fn LiveDaemon.step(mut d: LiveDaemon, timeout_ms: u32) -> bool
     !d.coord.quit
 }
 
-pub fn LiveDaemon.run_until_quit(mut d: LiveDaemon)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
-    while d.step(5) {}
+pub fn LiveDaemon.run_until_quit(mut d: LiveDaemon) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+    while !d.coord.quit {
+        let idle = d.coord.config.role == "receive-only" || (std.sys.Clock.now() / 1000).saturating_sub(d.last_motion) >= 500000
+        let wait: u32 = match d.coord.owner {
+            .Local => if d.coord.has_online_peer() && !idle { 2 } else { 16 },
+            .RemoteControlling { .. } => 1,
+            .ReceivingRemote { .. } => 2,
+        }
+        if !d.step(wait) { break }
+    }
 }
 
 pub fn LiveDaemon.shutdown(move d: LiveDaemon)
@@ -548,6 +665,22 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
         c.quit = true
         return "ok"
     }
+    if verb == "locate" && (n == 1 || n == 2) {
+        if n == 2 {
+            let .Some(id) = c.resolve_peer(args[1]) else { return "unknown or ambiguous peer" }
+            if !c.automatic(id) { return "auto-position disabled for peer" }
+            c.schedule_locate(id, now, true)
+            return "ok"
+        }
+        let scheduled: u32 = 0
+        for p in c.trust.peers_view() {
+            if c.automatic(p.peer_id) {
+                c.schedule_locate(p.peer_id, now, true)
+                scheduled += 1
+            }
+        }
+        return if scheduled > 0 { "ok" } else { "no automatic peers" }
+    }
     if n < 2 { return "missing argument" }
     if verb == "accept" && n == 2 {
         if args[1].len() != 6 { return "six digits required" }
@@ -569,7 +702,10 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
     let .Some(id) = c.resolve_peer(args[index]) else { return "unknown or ambiguous peer" }
     if verb == "revoke" && n == 2 { return success(c.revoke_peer(id, now)) }
     if verb == "auto-position" && n == 3 && (args[2] == "on" || args[2] == "off") {
-        return success(c.set_peer_auto_position(id.to_hex(), args[2] == "on"))
+        let enabled = args[2] == "on"
+        let ok = c.set_peer_auto_position(id.to_hex(), enabled)
+        if ok && enabled { c.schedule_locate(id, now, true) }
+        return success(ok)
     }
     if verb == "layout" && args[1] == "snap" && (n == 4 || n == 5) {
         let edge: tele_layout.Edge = match args[3] {
@@ -592,86 +728,11 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
     "invalid command"
 }
 
-priv fn LiveDaemon.poll_ctl(mut d: LiveDaemon, now: u64)
-    needs { std.sys.Fs, std.sys.Random, tele_net.IrohFfi } {
+priv fn LiveDaemon.poll_ctl(mut d: LiveDaemon, now: u64) needs { std.sys.Fs, std.sys.Random, tele_net.IrohFfi } {
     let path = "${d.home}/ctl.cmd"
     let input: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(cmd) = input else { return }
     if cmd.is_empty() || (try atomic_write(path, "")).is_err() { return }
     let response = d.command(cmd, now)
     if (try atomic_write("${d.home}/ctl.resp", response)).is_err() { d.coord.dirty = true }
-}
-
-priv fn exchange(home: str, cmd: str, timeout_ms: u32) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let path = "$home/ctl.cmd"
-    let reply = "$home/ctl.resp"
-    atomic_write(reply, "")?
-    atomic_write(path, cmd)?
-    let start = std.sys.Clock.now()
-    while std.sys.Clock.now() - start < timeout_ms.to_u64() * 1000000 {
-        let result: Option<str> = try std.sys.Fs.read_text(reply)
-        if result is .Some(line) { if !line.is_empty() { return .Some(line.clone()) } }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    atomic_write(path, "")?
-    .None
-}
-
-pub fn send_ctl_command(home_dir: str, cmd: str, timeout_ms: u32) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock } {
-    let lock = try { std.sys.Fs.lock_path_within("$home_dir/ctl.lock", std.time.millis(timeout_ms.to_i64()))? } catch { std.sys.IoError { .. } => return .None }
-    let result = try exchange(home_dir, cmd, timeout_ms)
-    lock.release()
-    result.ok() ?? .None
-}
-
-pub fn collect_doctor_report() -> str needs { tele_host.HostFfi, tele_net.IrohFfi } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field("version", TELE_VERSION)
-    w.field("os", os_name())
-    w.field("arch", arch_name())
-    let caps: u32 = 0
-    if (try tele_host.LiveHost.init(true)) is .Ok(h) {
-        caps = h.capabilities()
-        h.close_quiet()
-    }
-    w.field("capabilities_mask", caps)
-    let status: tele_net.BleStatus = .Error
-    if (try tele_net.IrohEndpoint.create(tele_net.EndpointConfig { enable_ble: true })) is .Ok(ep) {
-        status = (try ep.ble_status()).ok() ?? tele_net.BleStatus.Error
-        ep.close_quiet()
-    }
-    w.field("ble_status", std.text.show(status))
-    w.key("capabilities")
-    w.begin_object()
-    w.field("input_capture", (caps & tele_host.TELE_CAP_INPUT_CAPTURE) != 0)
-    w.field("input_emulate", (caps & tele_host.TELE_CAP_INPUT_EMULATE) != 0)
-    w.field("screen_capture", (caps & tele_host.TELE_CAP_SCREEN_CAPTURE) != 0)
-    w.field("window_capture", (caps & tele_host.TELE_CAP_WINDOW_CAPTURE) != 0)
-    w.field("virtual_display", (caps & tele_host.TELE_CAP_VIRTUAL_DISPLAY) != 0)
-    w.field("hw_video_enc", (caps & tele_host.TELE_CAP_HW_VIDEO_ENC) != 0)
-    w.field("hw_video_dec", (caps & tele_host.TELE_CAP_HW_VIDEO_DEC) != 0)
-    w.field("ultrasonic_io", (caps & tele_host.TELE_CAP_ULTRASONIC_IO) != 0)
-    w.field("imu_sensor", (caps & tele_host.TELE_CAP_IMU_SENSOR) != 0)
-    w.field("clipboard", (caps & tele_host.TELE_CAP_CLIPBOARD) != 0)
-    w.field("file_dnd", (caps & tele_host.TELE_CAP_FILE_DND) != 0)
-    w.field("native_tray", (caps & tele_host.TELE_CAP_NATIVE_TRAY) != 0)
-    w.field("trackpad_gestures", (caps & tele_host.TELE_CAP_TRACKPAD_GEST) != 0)
-    w.end_object()
-    w.key("readiness")
-    w.begin_object()
-    w.field("sensor", (caps & tele_host.TELE_CAP_IMU_SENSOR) != 0)
-    w.field("ultrasonic_audio", (caps & tele_host.TELE_CAP_ULTRASONIC_IO) != 0)
-    w.field("screen_capture", (caps & tele_host.TELE_CAP_SCREEN_CAPTURE) != 0)
-    w.field("window_capture", (caps & tele_host.TELE_CAP_WINDOW_CAPTURE) != 0)
-    w.field("virtual_display", (caps & tele_host.TELE_CAP_VIRTUAL_DISPLAY) != 0)
-    let codecs = tele_host.TELE_CAP_HW_VIDEO_ENC | tele_host.TELE_CAP_HW_VIDEO_DEC
-    w.field("hw_codec", (caps & codecs) == codecs)
-    w.field("tile_neon_codec", true)
-    w.field("ble_transport", status == .Ready)
-    w.end_object()
-    w.end_object()
-    w.finish()
 }

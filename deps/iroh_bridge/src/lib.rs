@@ -1,5 +1,6 @@
 mod ffi;
 mod peer;
+mod qos;
 mod runtime;
 mod ticket;
 
@@ -365,13 +366,23 @@ mod tests {
             assert_eq!(tele_iroh_set_peer_authorized(a.h, b.id.as_ptr(), 32, 0), 0);
             a.wait(TELE_EV_PEER_DISCONNECTED, &b);
             b.wait(TELE_EV_PEER_DISCONNECTED, &a);
-            // QUIC can finish the client handshake before the server's 403 arrives.
-            if tele_iroh_connect_peer(b.h, a.id.as_ptr(), 32) == 0 {
-                b.wait(TELE_EV_PEER_DISCONNECTED, &a);
-            }
+            // Non-blocking connect returns immediately; unauthorized dial must never connect on server.
+            assert_eq!(tele_iroh_connect_peer(b.h, a.id.as_ptr(), 32), 0);
             let mut e = TeleIrohEvent::default();
-            while tele_iroh_poll_event(a.h, 100, &mut e, null_mut(), 0) == 1 {
+            while tele_iroh_poll_event(a.h, 150, &mut e, null_mut(), 0) == 1 {
                 assert_ne!(e.kind, TELE_EV_PEER_CONNECTED);
+            }
+            let mut b_connected = false;
+            let mut b_disconnected = false;
+            while tele_iroh_poll_event(b.h, 50, &mut e, null_mut(), 0) == 1 {
+                if e.peer_id == a.id && e.kind == TELE_EV_PEER_CONNECTED {
+                    b_connected = true;
+                } else if e.peer_id == a.id && e.kind == TELE_EV_PEER_DISCONNECTED {
+                    b_disconnected = true;
+                }
+            }
+            if b_connected && !b_disconnected {
+                b.wait(TELE_EV_PEER_DISCONNECTED, &a);
             }
             assert_eq!(tele_iroh_set_peer_authorized(a.h, b.id.as_ptr(), 32, 1), 0);
             assert_eq!(tele_iroh_connect_peer(b.h, a.id.as_ptr(), 32), 0);
@@ -380,5 +391,146 @@ mod tests {
             assert_eq!(tele_iroh_disconnect_peer(b.h, a.id.as_ptr(), 32), 0);
             a.wait(TELE_EV_PEER_DISCONNECTED, &b);
         }
+    }
+
+    #[test]
+    fn connect_peer_non_blocking_and_dedup() {
+        let a = Node::new(0);
+        let offline = *iroh::SecretKey::generate().public().as_bytes();
+        unsafe {
+            assert_eq!(
+                tele_iroh_connect_peer(a.h, a.id.as_ptr(), 32),
+                TELE_IROH_ERR_ARG
+            );
+            let t0 = Instant::now();
+            assert_eq!(
+                tele_iroh_connect_peer(a.h, offline.as_ptr(), 32),
+                TELE_IROH_OK
+            );
+            assert_eq!(
+                tele_iroh_connect_peer(a.h, offline.as_ptr(), 32),
+                TELE_IROH_OK
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(50),
+                "tele_iroh_connect_peer blocked for {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_qos_getsockopt_and_live_endpoint() {
+        use std::os::fd::AsRawFd;
+        // Direct IPv4 UDP socket verification via getsockopt.
+        let v4 = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind v4");
+        let r4 = qos::apply_voice_qos_fd(v4.as_raw_fd(), false);
+        assert!(
+            r4.service_ok,
+            "expected AC_VO service/priority on IPv4 socket, got {r4:?}"
+        );
+        assert!(
+            r4.dscp_ok,
+            "expected DSCP EF (0xB8) on IPv4 socket, got {r4:?}"
+        );
+        assert_eq!(r4.dscp_val & 0xFC, qos::DSCP_EF_TOS & 0xFC);
+
+        // Direct IPv6 UDP socket verification via getsockopt (when IPv6 loopback is available).
+        if let Ok(v6) = std::net::UdpSocket::bind("[::1]:0") {
+            let r6 = qos::apply_voice_qos_fd(v6.as_raw_fd(), true);
+            assert!(
+                r6.service_ok,
+                "expected AC_VO service/priority on IPv6 socket, got {r6:?}"
+            );
+            assert!(
+                r6.dscp_ok,
+                "expected DSCP EF (0xB8) IPV6_TCLASS on IPv6 socket, got {r6:?}"
+            );
+        }
+
+        // Live iroh::Endpoint bound UDP socket verification via getsockopt!
+        let node = Node::new(0);
+        let bridge = runtime::get(node.h).expect("bridge");
+        let bound = bridge.state.endpoint.bound_sockets();
+        assert!(!bound.is_empty(), "endpoint should have bound UDP sockets");
+        let reports = qos::inspect_bound_addrs(&bound);
+        assert!(
+            !reports.is_empty(),
+            "expected to inspect live bound iroh UDP sockets for {bound:?}"
+        );
+        for (addr, rep) in &reports {
+            assert!(
+                rep.service_ok && rep.dscp_ok,
+                "live iroh socket {addr} missing AC_VO/DSCP EF QoS: {rep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc3550_jitter_no_explosion_on_heartbeat_echo_or_awdl() {
+        let make_pkt = |kind: u8, seq: u32, tx_us: u64| -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.push(1); // PROTO_VERSION
+            b.push(kind);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&tx_us.to_be_bytes());
+            b.extend_from_slice(&[0u8; 12]);
+            b
+        };
+
+        // 1. Reproduce the exact idle Heartbeat + Echo pattern (6 ms then 994 ms gaps!)
+        // Previously this exploded jitter_us to 565,475–829,602 us!
+        let mut m = peer::Metrics::default();
+        let base = Instant::now();
+        let mut tx = 10_000_000u64;
+        let mut rx = 0u64;
+        for i in 0u32..30 {
+            let hb = make_pkt(10, i * 2 + 1, tx);
+            m.receive(&hb, base + Duration::from_micros(rx));
+            // Echo sent 6ms later, arrives with 0.3ms transit variation.
+            let echo = make_pkt(10, i * 2 + 2, tx + 6_000);
+            m.receive(&echo, base + Duration::from_micros(rx + 6_300));
+            // Duplicate packet (same tx_us) must be ignored.
+            m.receive(&echo, base + Duration::from_micros(rx + 6_600));
+            tx += 1_000_000;
+            rx += 1_000_100;
+        }
+        assert!(
+            m.counters.jitter_us < 1_000,
+            "idle heartbeat+echo jitter exploded: {} us",
+            m.counters.jitter_us
+        );
+
+        // 2. Simulate 120 Hz motion under real macOS AWDL (5 ms baseline + 75 ms stall every 500 ms).
+        let mut awdl = peer::Metrics::default();
+        for i in 0u64..360 {
+            let tx_us = 1_000_000 + i * 8_333;
+            let phase = (i * 8_333) % 500_000;
+            let delay = 75_000_u64.saturating_sub(phase);
+            let rx_us = i * 8_333 + 5_000 + delay;
+            let pkt = make_pkt(2, (i + 1) as u32, tx_us);
+            awdl.receive(&pkt, base + Duration::from_micros(rx_us));
+        }
+        assert!(
+            awdl.counters.jitter_us > 1_000 && awdl.counters.jitter_us < 35_000,
+            "AWDL RFC 3550 jitter out of realistic range (1..35ms): {} us",
+            awdl.counters.jitter_us
+        );
+
+        // 3. Long pause (> 2.5s) and single huge spike must stay clamped <= 150ms / 16.
+        let mut paused = peer::Metrics::default();
+        paused.receive(&make_pkt(2, 1, 100_000), base);
+        paused.receive(
+            &make_pkt(2, 2, 10_100_000),
+            base + Duration::from_secs(10),
+        );
+        assert_eq!(paused.counters.jitter_us, 0);
+        // Out-of-order older packet must not corrupt baseline or jitter.
+        paused.receive(
+            &make_pkt(2, 3, 5_000_000),
+            base + Duration::from_secs(10) + Duration::from_millis(5),
+        );
+        assert_eq!(paused.counters.jitter_us, 0);
     }
 }

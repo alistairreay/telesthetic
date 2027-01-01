@@ -64,6 +64,8 @@ static int probe_video(void) {
     return found;
 }
 
+static size_t list(TeleLinuxHost *h, TeleHostDisplayInfo *out, size_t cap);
+
 void tele_linux_display_init(TeleLinuxHost *h) {
     for (size_t i = 0; i < COUNT(h->streams); ++i) h->streams[i].v4l2_fd = -1;
     if (h->headless) {
@@ -82,16 +84,19 @@ void tele_linux_display_init(TeleLinuxHost *h) {
         h->has_pipewire = LOAD(h->pipewire, pw_get_library_version, version) && version();
     }
     TeleX11 *x = &h->x11;
-    if (!x->d) return;
-    x->randr = tele_open("libXrandr.so.2");
-    x->ext = tele_open("libXext.so.6");
-    x->composite = tele_open("libXcomposite.so.1");
-    int (*shm)(Display *), (*composite)(Display *, int *, int *);
-    int a, b;
-    h->has_shm = LOAD(x->ext, XShmQueryExtension, shm) && shm(x->d);
-    h->has_composite = LOAD(x->composite, XCompositeQueryExtension, composite) &&
-                       composite(x->d, &a, &b);
-    if (h->session == TELE_SESSION_X11) h->caps |= TELE_CAP_SCREEN_CAPTURE | TELE_CAP_WINDOW_CAPTURE;
+    if (x->d) {
+        x->randr = tele_open("libXrandr.so.2");
+        x->ext = tele_open("libXext.so.6");
+        x->composite = tele_open("libXcomposite.so.1");
+        int (*shm)(Display *), (*composite)(Display *, int *, int *);
+        int a, b;
+        h->has_shm = LOAD(x->ext, XShmQueryExtension, shm) && shm(x->d);
+        h->has_composite = LOAD(x->composite, XCompositeQueryExtension, composite) &&
+                           composite(x->d, &a, &b);
+        if (h->session == TELE_SESSION_X11) h->caps |= TELE_CAP_SCREEN_CAPTURE | TELE_CAP_WINDOW_CAPTURE;
+    }
+    TeleHostDisplayInfo initial[16];
+    list(h, initial, COUNT(initial));
 }
 
 typedef struct {
@@ -124,9 +129,14 @@ static size_t drm_list(TeleHostDisplayInfo *out, size_t cap) {
     glob_t paths = {0};
     size_t n = 0;
     int x = 0;
+    char card[32] = {0};
     if (!glob("/sys/class/drm/card*-*/status", 0, NULL, &paths)) {
         for (size_t i = 0; i < paths.gl_pathc && n < cap; ++i) {
             char *path = paths.gl_pathv[i], state[32];
+            const char *name = path + 15, *dash = strchr(name, '-');
+            size_t clen = dash ? (size_t)(dash - name) : 0;
+            if (!clen || clen >= sizeof(card)) continue;
+            if (card[0] && (strlen(card) != clen || memcmp(card, name, clen))) continue;
             FILE *file = fopen(path, "re");
             if (!file) continue;
             int connected = fgets(state, sizeof(state), file) && !strcmp(state, "connected\n");
@@ -137,10 +147,11 @@ static size_t drm_list(TeleHostDisplayInfo *out, size_t cap) {
             if (!file) continue;
             unsigned w, height;
             if (fscanf(file, "%ux%u", &w, &height) == 2 && dimensions(w, height)) {
-                out[n] = (TeleHostDisplayInfo){.display_id=i+1, .width=w, .height=height,
+                if (!card[0]) { memcpy(card, name, clen); card[clen] = 0; }
+                out[n] = (TeleHostDisplayInfo){.display_id=(uint32_t)(n+1), .width=w, .height=height,
                     .scale_milli=1000, .refresh_mhz=60000, .x=x, .is_primary=!n};
                 ++n;
-                x += w;
+                x += (int)w;
             }
             fclose(file);
         }
@@ -160,17 +171,16 @@ static size_t hypr_list(TeleLinuxHost *h, TeleHostDisplayInfo *out, size_t cap) 
         int own = 0;
         for (size_t i = 0; i < COUNT(h->virtuals); ++i)
             if (h->virtuals[i].name[0] && strstr(p, h->virtuals[i].name)) own = 1;
-        unsigned w = strtoul(tele_field(p, "\"width\""), NULL, 10);
-        unsigned height = strtoul(tele_field(p, "\"height\""), NULL, 10);
-        double scale = atof(tele_field(p, "\"scale\""));
-        double hz = atof(tele_field(p, "\"refreshRate\""));
-        if (!own && dimensions(w, height)) {
+        unsigned rw = strtoul(tele_field(p, "\"width\""), NULL, 10), rh = strtoul(tele_field(p, "\"height\""), NULL, 10);
+        int tr = atoi(tele_field(p, "\"transform\""));
+        double scale = atof(tele_field(p, "\"scale\"")), hz = atof(tele_field(p, "\"refreshRate\""));
+        double sc = scale > 0 && scale < 100 ? scale : 1.0;
+        unsigned w = (unsigned)(((tr & 1) ? rh : rw) / sc + 0.5), height = (unsigned)(((tr & 1) ? rw : rh) / sc + 0.5);
+        if (!own && dimensions(w, height))
             out[n++] = (TeleHostDisplayInfo){.display_id=1u+strtoul(tele_field(p, "\"id\""), NULL, 10),
                 .width=w, .height=height, .x=atoi(tele_field(p, "\"x\"")), .y=atoi(tele_field(p, "\"y\"")),
-                .scale_milli=scale > 0 && scale < 100 ? (unsigned)(scale*1000) : 1000,
-                .refresh_mhz=hz > 0 && hz < 10000 ? (unsigned)(hz*1000) : 60000,
+                .scale_milli=(unsigned)(sc*1000 + 0.5), .refresh_mhz=hz > 0 && hz < 10000 ? (unsigned)(hz*1000) : 60000,
                 .is_primary=!strncmp(tele_field(p, "\"focused\""), "true", 4)};
-        }
         if (!next) break;
         *next = '"';
         p = next;
@@ -186,6 +196,7 @@ static size_t list(TeleLinuxHost *h, TeleHostDisplayInfo *out, size_t cap) {
             .scale_milli=1000, .refresh_mhz=60000, .is_primary=1, .is_virtual=1};
     } else {
         if (h->session == TELE_SESSION_HYPRLAND) n = hypr_list(h, out, cap);
+        if (!n && h->session == TELE_SESSION_WAYLAND) n = tele_wl_list_outputs(h->wayland, out, cap);
         if (!n) n = randr_list(&h->x11, out, cap);
         if (!n && h->session == TELE_SESSION_X11 && h->x11.d) {
             Xid root;
@@ -199,8 +210,23 @@ static size_t list(TeleLinuxHost *h, TeleHostDisplayInfo *out, size_t cap) {
         for (size_t i = 0; i < n; ++i) primary |= out[i].is_primary;
         if (n && !primary) out[0].is_primary = 1;
     }
+    size_t phys = n;
     for (size_t i = 0; i < COUNT(h->virtuals) && n < cap; ++i)
         if (h->virtuals[i].info.display_id) out[n++] = h->virtuals[i].info;
+    if (phys) {
+        int32_t x0 = out[0].x, y0 = out[0].y;
+        int64_t x1 = (int64_t)x0 + out[0].width, y1 = (int64_t)y0 + out[0].height;
+        for (size_t i = 1; i < phys; ++i) {
+            if (out[i].x < x0) x0 = out[i].x;
+            if (out[i].y < y0) y0 = out[i].y;
+            if ((int64_t)out[i].x + out[i].width > x1) x1 = (int64_t)out[i].x + out[i].width;
+            if ((int64_t)out[i].y + out[i].height > y1) y1 = (int64_t)out[i].y + out[i].height;
+        }
+        h->display_x = x0;
+        h->display_y = y0;
+        h->display_w = x1 > x0 ? (uint32_t)(x1 - x0) : 1;
+        h->display_h = y1 > y0 ? (uint32_t)(y1 - y0) : 1;
+    }
     return n;
 }
 
@@ -716,7 +742,5 @@ void tele_linux_display_shutdown(TeleLinuxHost *h) {
     for (size_t i = 0; i < COUNT(h->streams); ++i) stop(&h->streams[i]);
     for (size_t i = 0; i < COUNT(h->viewers); ++i) destroy_viewer(&h->x11, &h->viewers[i]);
     for (size_t i = 0; i < COUNT(h->virtuals); ++i) remove_output(&h->virtuals[i]);
-    tele_close(h->wayland);
-    tele_close(h->pipewire);
-    tele_close(h->va);
+    tele_close(h->wayland); tele_close(h->pipewire); tele_close(h->va);
 }

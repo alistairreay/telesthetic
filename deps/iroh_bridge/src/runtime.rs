@@ -247,6 +247,7 @@ async fn start(cfg: TeleIrohConfig, key: SecretKey) -> Option<(Arc<State>, Vec<J
         }
         Err(_) => return None,
     };
+    let _ = crate::qos::apply_voice_qos_to_bound_addrs(&endpoint.bound_sockets());
     let (ble, central) = ble.unzip();
     let status = match &ble {
         Some(adapter) => u8::from(matches!(
@@ -385,12 +386,12 @@ async fn beacon(state: Arc<State>) {
     packet[36..].copy_from_slice(&addr.port().to_be_bytes());
     let mut buf = [0; 39];
     let mut tick = interval(Duration::from_secs(5));
-    let mut seen = HashMap::new();
+    let mut seen: HashMap<EndpointId, (SocketAddr, Instant)> = HashMap::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 let _ = socket.send_to(&packet, (GROUP, 41777)).await;
-                seen.retain(|_, time: &mut Instant| time.elapsed() < Duration::from_secs(20));
+                seen.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(20));
             }
             msg = socket.recv_from(&mut buf) => {
                 let Ok((n, source)) = msg else { return };
@@ -402,7 +403,11 @@ async fn beacon(state: Arc<State>) {
                 if port == 0 { continue; }
                 let ip = SocketAddr::new(source.ip(), port);
                 state.lookup.add_endpoint_info(EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]));
-                if seen.insert(id, Instant::now()).is_none() {
+                let changed = match seen.insert(id, (ip, Instant::now())) {
+                    None => true,
+                    Some((prev_ip, _)) => prev_ip != ip,
+                };
+                if changed {
                     let event = TeleIrohEvent::new(TELE_EV_PEER_DISCOVERED, TELE_DISC_MDNS, *id.as_bytes());
                     state.events.push(event, Bytes::new());
                 }

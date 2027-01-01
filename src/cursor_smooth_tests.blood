@@ -1,0 +1,442 @@
+namespace tele_core
+
+@overflow(wrap)
+priv fn bench_lcg(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed
+}
+
+priv fn euclid(x0: i32, y0: i32, x1: i32, y1: i32) -> f64 {
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+@derive(Copy)
+priv struct SimPkt {
+    rx_us: u64,
+    tx_us: u64,
+    kind: u8,
+    x: i32,
+    y: i32,
+}
+
+priv fn sort_pkts(mut pkts: Vec<SimPkt>) {
+    let n = pkts.len()
+    for i in 1..n {
+        let key = pkts[i]
+        let j = i
+        while j > 0 && pkts[j - 1].rx_us > key.rx_us {
+            pkts[j] = pkts[j - 1]
+            j -= 1
+        }
+        pkts[j] = key
+    }
+}
+
+test "cursor smoother clean LAN zero added latency and reset semantics" {
+    let s = CursorSmoother.new()
+    s.set_display(1, 0, 0, 1920, 1080)
+    s.reset(100, 100, 1000)
+    assert s.active && s.vel_x == 0.0 && s.vel_y == 0.0 && s.jitter_ema_us == 0.0
+
+    let max_added_us: u64 = 0
+    let emitted: u32 = 0
+    let rng: u64 = 12345
+    for i in 1u64..241 {
+        let tx_us = 10000 + i * 8333
+        rng = bench_lcg(mut rng)
+        let jitter: u64 = (rng >> 33) % 600
+        let rx_us = tx_us + 5000 + jitter
+        let x = 200 + (i * 5).to_i32()
+        let y = 300 + (i * 2).to_i32()
+        let out = s.on_pointer_abs(x, y, 1, tx_us, rx_us)
+        assert out.is_some()
+        if out is .Some(ev) {
+            assert ev.x == x && ev.y == y
+            let added = ev.timestamp_us.saturating_sub(rx_us)
+            if added > max_added_us { max_added_us = added }
+            emitted += 1
+        }
+    }
+    assert emitted == 240 && max_added_us == 0 && s.jitter_ema_us < 5000.0
+
+    // Clean pause (120 ms hand pause on clean LAN) must also pass through at 0.0 ms latency.
+    let pause_tx: u64 = 10000 + 240 * 8333 + 120000
+    let pause_rx: u64 = pause_tx + 5100
+    let after_pause = s.on_pointer_abs(1500, 800, 1, pause_tx, pause_rx)
+    assert after_pause.is_some()
+    if after_pause is .Some(ev) {
+        assert ev.x == 1500 && ev.y == 800 && ev.timestamp_us == pause_rx
+    }
+
+    // Reset (KvmEnter / Warp / KvmLeave / disconnect) snaps immediately with zero velocity.
+    s.reset(10, 20, pause_rx + 1000)
+    assert s.cur_x == 10.0 && s.cur_y == 20.0 && s.vel_x == 0.0 && s.vel_y == 0.0
+    s.deactivate()
+    assert !s.active
+}
+
+test "cursor smoother clamps extrapolation to 35 px and display bounds and snaps clicks to 0 px" {
+    let s = CursorSmoother.new()
+    // Negative-origin secondary display [-1920 .. -1, -300 .. 779].
+    s.set_display(3, -1920, -300, 1920, 1080)
+    s.reset(-200, 100, 1000)
+
+    // Feed a 75 ms AWDL stall so smoother enters degraded mode with strong rightward velocity.
+    let _ = s.on_pointer_abs(-190, 100, 3, 10000, 15000)
+    let _ = s.on_pointer_abs(-160, 100, 3, 18333, 98333)
+    let _ = s.on_pointer_abs(-130, 100, 3, 26666, 98400)
+    let _ = s.on_pointer_abs(-100, 100, 3, 35000, 98450)
+    let _ = s.on_pointer_abs(-30, 100, 3, 43333, 98500)
+    assert s.jitter_ema_us >= 5000.0 && s.last_burst_gap_us >= 75000
+
+    // Glide ticks during a subsequent packet gap must stay within display right edge (-1)
+    // and never extrapolate more than 35 px past target_x (-30).
+    let max_extrap: f64 = 0.0
+    for step in 1u64..10 {
+        let now = 98500 + step * 8000
+        if s.tick_emit(now) is .Some(ev) {
+            assert ev.x >= -1920 && ev.x <= -1
+            assert ev.y >= -300 && ev.y <= 779
+            let ext = (ev.x - (-30)).to_f64()
+            if ext > max_extrap { max_extrap = ext }
+        }
+    }
+    assert max_extrap <= 35.5
+
+    // Push target to the exact corner and verify snap_exact forces 0.0 px click error.
+    let _ = s.on_pointer_abs(-10, -295, 3, 110000, 180000)
+    let snap = s.snap_exact(180000)
+    assert snap.is_some()
+    if snap is .Some(ev) {
+        assert ev.x == -10 && ev.y == -295
+    }
+    // Second snap_exact with no change emits nothing (deduplicated).
+    assert s.snap_exact(180100).is_none()
+}
+
+test "controller trailing settle re-sends once after 18 ms and recovers dropped final motion" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    cross_right(mut a)
+    deliver(mut a, mut b, 1000)
+    a.net_ops = []
+    b.host_ops = []
+
+    // Move controller cursor to (350, 420) across 3 events; DROP the final motion packet!
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 100, dy: 50, timestamp_us: 10000 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 100, dy: 50, timestamp_us: 18000 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 147, dy: 120, timestamp_us: 26000 })
+    let final_x = a.cx
+    let final_y = a.cy
+    assert a.net_ops.len() == 3
+    // Drop the 3rd (last) motion packet!
+    let _ = a.net_ops.pop()?
+    deliver(mut a, mut b, 31000)
+    assert b.smoother.last_emit_ix != final_x || b.smoother.last_emit_iy != final_y
+
+    // Tick at +17 ms (43000): must NOT fire yet.
+    a.tick(43000)
+    assert a.net_ops.is_empty()
+
+    // Tick at +18 ms (44000): fires EXACTLY ONE confirming PointerAbs at (final_x, final_y)!
+    a.tick(44000)
+    assert a.net_ops.len() == 1
+    deliver(mut a, mut b, 49000)
+    assert b.smoother.target_x == final_x.to_f64() && b.smoother.target_y == final_y.to_f64()
+    // Converge smoother smoothly to the exact final resting position (0.0 px error).
+    for step in 1u64..30 { b.tick(49000 + step * 8000) }
+    assert b.smoother.last_emit_ix == final_x && b.smoother.last_emit_iy == final_y
+
+    // Subsequent ticks while stationary must emit ZERO pointer packets!
+    a.net_ops = []
+    for t in 1u64..20 {
+        a.tick(44000 + t * 20000)
+    }
+    let ptr_sends: u32 = 0
+    for op in a.net_ops {
+        if op is .Datagram { packet, .. } {
+            if packet.payload is .PointerAbs { .. } { ptr_sends += 1 }
+        }
+    }
+    assert ptr_sends == 0
+}
+
+test "trusted offline peer reconnect uses 3s-6s-12s-30s backoff and resets on BLE or connect" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let id = b.local_id
+    a.net_ops = []
+
+    // Peer disconnects at t = 1_000_000 us.
+    a.disconnect(id, 1000000)
+    assert a.net_ops.is_empty()
+
+    // 2s later: not due yet.
+    assert !a.maybe_reconnect_peer(id, 3999999)
+    // +3s (t = 4_000_000): Retry #1 fires!
+    assert a.maybe_reconnect_peer(id, 4000000)
+    assert a.net_ops.len() == 1
+    // Duplicate poll while .Connect is still queued must NOT double-queue.
+    assert !a.maybe_reconnect_peer(id, 10000000)
+    a.net_ops = []
+
+    // +6s after Retry #1 (t = 10_000_000): Retry #2 fires!
+    assert !a.maybe_reconnect_peer(id, 9999999)
+    assert a.maybe_reconnect_peer(id, 10000000)
+    a.net_ops = []
+
+    // +12s after Retry #2 (t = 22_000_000): Retry #3 fires!
+    assert !a.maybe_reconnect_peer(id, 21999999)
+    assert a.maybe_reconnect_peer(id, 22000000)
+    a.net_ops = []
+
+    // +30s after Retry #3 (t = 52_000_000): Retry #4 fires (clamped at 30s)!
+    assert !a.maybe_reconnect_peer(id, 51999999)
+    assert a.maybe_reconnect_peer(id, 52000000)
+    a.net_ops = []
+    assert !a.maybe_reconnect_peer(id, 81999999)
+    assert a.maybe_reconnect_peer(id, 82000000)
+    a.net_ops = []
+
+    // BLE discovery at t = 85_000_000 immediately resets backoff and triggers .Connect!
+    a.on_net_event(.PeerDiscovered { peer_id: id, source: .Ble, rssi_dbm: -55,
+        timestamp_us: 85000000, payload: std.bytes.of_str("iPad") }, 85000000)
+    let ble_connects: u32 = 0
+    for op in a.net_ops { if op is .Connect(target) { if target == id { ble_connects += 1 } } }
+    assert ble_connects == 1
+    a.net_ops = []
+
+    // After BLE reset, next retry backoff restarts at 3s (t = 88_000_000), not 30s!
+    assert !a.maybe_reconnect_peer(id, 87999999)
+    assert a.maybe_reconnect_peer(id, 88000000)
+    a.net_ops = []
+
+    // Reconnecting clears backoff completely; next disconnect starts fresh at 3s!
+    a.on_net_event(.PeerConnected { peer_id: id, timestamp_us: 90000000 }, 90000000)
+    assert !a.maybe_reconnect_peer(id, 95000000)
+    a.disconnect(id, 100000000)
+    a.net_ops = []
+    assert !a.maybe_reconnect_peer(id, 102999999)
+    assert a.maybe_reconnect_peer(id, 103000000)
+}
+
+test "AWDL 75ms/500ms + 2% loss degraded-network benchmark: RAW vs MITIGATED" {
+    // 1. Clean LAN check (5 ms baseline + +/-0.3 ms noise, 0% loss) => MUST be 0.0 ms added latency.
+    let clean = CursorSmoother.new()
+    clean.set_display(1, 0, 0, 1920, 1080)
+    clean.reset(1150, 540, 100000)
+    let clean_max_added_us: u64 = 0
+    let rng: u64 = 424242
+    let pi: f64 = 3.14159265358979323846
+    for i in 1u64..240 {
+        let tx = 100000 + i * 8333
+        rng = bench_lcg(mut rng)
+        let rx = tx + 5000 + ((rng >> 33) % 300)
+        let a = 2.0 * pi * (i.to_f64() * 8333.0 / 1000000.0)
+        let cx = round_i32(960.0 + 190.0 * std.f64.cos(a))
+        let cy = round_i32(540.0 + 190.0 * std.f64.sin(a))
+        if clean.on_pointer_abs(cx, cy, 1, tx, rx) is .Some(ev) {
+            let added = ev.timestamp_us.saturating_sub(rx)
+            if added > clean_max_added_us { clean_max_added_us = added }
+        } else { assert false }
+    }
+    assert clean_max_added_us == 0
+
+    // 2. Smooth 120 Hz circular motion (R=190px, 1 rev/s => v=1194 px/s, RAW 75ms jump ~95-105px)
+    // over 4.0 seconds (8 full 500ms macOS AWDL cycles) + 2% packet loss + dropped final packet.
+    let pkts = Vec.new<SimPkt>()
+    rng = 987654321
+    let start_us: u64 = 100000
+    let frames: u64 = 480
+    let last_tx_x: i32 = 960
+    let last_tx_y: i32 = 540
+    let last_tx_us: u64 = start_us
+
+    for i in 0u64..frames {
+        let tx_us = start_us + i * 8333
+        let angle = 2.0 * pi * (i.to_f64() * 8333.0 / 1000000.0)
+        let x = round_i32(960.0 + 190.0 * std.f64.cos(angle))
+        let y = round_i32(540.0 + 190.0 * std.f64.sin(angle))
+        last_tx_x = x
+        last_tx_y = y
+        last_tx_us = tx_us
+
+        // 75 ms periodic AWDL dwell every 500 ms + 5 ms baseline + 0.3 ms burst release.
+        let phase = tx_us % 500000
+        rng = bench_lcg(mut rng)
+        let micro_jit: u64 = (rng >> 33) % 300
+        let rx_us: u64 = if phase < 75000 {
+            let dwell_end = tx_us - phase + 75000
+            let slot = phase / 8333
+            dwell_end + 5000 + slot * 35
+        } else {
+            tx_us + 5000 + micro_jit
+        }
+
+        // 2% random packet loss on motion datagrams (except first packet).
+        rng = bench_lcg(mut rng)
+        let drop_motion = i > 0 && ((rng >> 33) % 50) == 0
+        if !drop_motion {
+            pkts.push(SimPkt { rx_us, tx_us, kind: 1, x, y })
+        }
+    }
+
+    // Explicitly drop the very last motion packet and emit the 18ms trailing settle re-send!
+    let settle_tx = last_tx_us + SETTLE_DELAY_US
+    let settle_phase = settle_tx % 500000
+    let settle_rx = if settle_phase < 75000 {
+        settle_tx - settle_phase + 75000 + 5000
+    } else {
+        settle_tx + 5000
+    }
+    if pkts.len() > 0 { let _ = pkts.pop()? }
+    let raw_pkts = pkts.clone()
+    pkts.push(SimPkt { rx_us: settle_rx, tx_us: settle_tx, kind: 1, x: last_tx_x, y: last_tx_y })
+    sort_pkts(mut raw_pkts)
+    sort_pkts(mut pkts)
+
+    // Measure RAW vs MITIGATED over steady-state AWDL cycles 2..8 (t >= 620_000 us).
+    let steady_start: u64 = 620000
+    let motion_end: u64 = start_us + (frames - 1) * 8333
+    let raw_x: i32 = 1150
+    let raw_y: i32 = 540
+    let raw_last_emit: u64 = 0
+    let raw_max_freeze_us: u64 = 0
+    let raw_max_vblank_jump: f64 = 0.0
+    let raw_prev_vx: i32 = 1150
+    let raw_prev_vy: i32 = 540
+    let ridx: u64 = 0
+    let t: u64 = start_us
+    let next_vblank: u64 = start_us + 16667
+    while t <= settle_rx + 150000 {
+        while ridx < raw_pkts.len() && raw_pkts[ridx].rx_us <= t {
+            let p = raw_pkts[ridx]
+            if p.x != raw_x || p.y != raw_y {
+                if raw_last_emit >= steady_start && p.rx_us <= motion_end {
+                    let gap = p.rx_us.saturating_sub(raw_last_emit)
+                    if gap > raw_max_freeze_us { raw_max_freeze_us = gap }
+                }
+                raw_x = p.x
+                raw_y = p.y
+                raw_last_emit = p.rx_us
+            }
+            ridx += 1
+        }
+        if t >= next_vblank {
+            if t >= steady_start && t <= motion_end {
+                let jump = euclid(raw_prev_vx, raw_prev_vy, raw_x, raw_y)
+                if jump > raw_max_vblank_jump { raw_max_vblank_jump = jump }
+            }
+            raw_prev_vx = raw_x
+            raw_prev_vy = raw_y
+            next_vblank += 16667
+        }
+        t += 1000
+    }
+    let raw_final_err = euclid(raw_x, raw_y, last_tx_x, last_tx_y)
+
+    let s = CursorSmoother.new()
+    s.set_display(1, 0, 0, 1920, 1080)
+    s.reset(1150, 540, start_us)
+    let mit_x: i32 = 1150
+    let mit_y: i32 = 540
+    let mit_last_emit: u64 = 0
+    let mit_max_freeze_us: u64 = 0
+    let mit_max_vblank_jump: f64 = 0.0
+    let mit_prev_vx: i32 = 1150
+    let mit_prev_vy: i32 = 540
+    let midx: u64 = 0
+    t = start_us
+    next_vblank = start_us + 16667
+    while t <= settle_rx + 150000 {
+        while midx < pkts.len() && pkts[midx].rx_us <= t {
+            let p = pkts[midx]
+            if s.on_pointer_abs(p.x, p.y, 1, p.tx_us, p.rx_us) is .Some(ev) {
+                if mit_last_emit >= steady_start && ev.timestamp_us <= motion_end {
+                    let gap = ev.timestamp_us.saturating_sub(mit_last_emit)
+                    if gap > mit_max_freeze_us { mit_max_freeze_us = gap }
+                }
+                mit_x = ev.x
+                mit_y = ev.y
+                mit_last_emit = ev.timestamp_us
+            }
+            midx += 1
+        }
+        if s.tick_emit(t) is .Some(ev) {
+            if mit_last_emit >= steady_start && ev.timestamp_us <= motion_end {
+                let gap = ev.timestamp_us.saturating_sub(mit_last_emit)
+                if gap > mit_max_freeze_us { mit_max_freeze_us = gap }
+            }
+            mit_x = ev.x
+            mit_y = ev.y
+            mit_last_emit = ev.timestamp_us
+        }
+        if t >= next_vblank {
+            if t >= steady_start && t <= motion_end {
+                let jump = euclid(mit_prev_vx, mit_prev_vy, mit_x, mit_y)
+                if jump > mit_max_vblank_jump { mit_max_vblank_jump = jump }
+            }
+            mit_prev_vx = mit_x
+            mit_prev_vy = mit_y
+            next_vblank += 16667
+        }
+        t += 1000
+    }
+    let mit_final_err = euclid(mit_x, mit_y, last_tx_x, last_tx_y)
+
+    // 3. Measure 20 clicks across the identical AWDL trace (including clicks right after stalls!).
+    let cs = CursorSmoother.new()
+    cs.set_display(1, 0, 0, 1920, 1080)
+    cs.reset(1150, 540, start_us)
+    let click_x: i32 = 1150
+    let click_y: i32 = 540
+    let exact_clicks: u32 = 0
+    let max_click_err: f64 = 0.0
+    let clicks_done: u32 = 0
+    let cidx: u64 = 0
+    t = start_us
+    while t <= motion_end + 100000 {
+        while cidx < pkts.len() && pkts[cidx].rx_us <= t {
+            let p = pkts[cidx]
+            if cs.on_pointer_abs(p.x, p.y, 1, p.tx_us, p.rx_us) is .Some(ev) {
+                click_x = ev.x
+                click_y = ev.y
+            }
+            if cidx >= 30 && clicks_done < 20 && ((cidx - 30) % 20) == 0 {
+                if cs.snap_exact(p.rx_us + 100) is .Some(ev) {
+                    click_x = ev.x
+                    click_y = ev.y
+                }
+                let cerr = euclid(click_x, click_y, p.x, p.y)
+                if cerr > max_click_err { max_click_err = cerr }
+                if cerr == 0.0 { exact_clicks += 1 }
+                clicks_done += 1
+            }
+            cidx += 1
+        }
+        if cs.tick_emit(t) is .Some(ev) {
+            click_x = ev.x
+            click_y = ev.y
+        }
+        t += 1000
+    }
+
+    provide { std.sys.Host } {
+        let ratio = if mit_max_vblank_jump > 0.0 { raw_max_vblank_jump / mit_max_vblank_jump } else { 0.0 }
+        let msg = "AWDL_BENCH clean_added_us=$clean_max_added_us raw_freeze_us=$raw_max_freeze_us mit_freeze_us=$mit_max_freeze_us raw_jump_px=$raw_max_vblank_jump mit_jump_px=$mit_max_vblank_jump ratio=${ratio}x clicks=$exact_clicks/20 max_click_err=$max_click_err raw_final_err=$raw_final_err mit_final_err=$mit_final_err\n"
+        std.sys.Stdio.write_out(msg)?
+    }
+
+    // Strict proof assertions matching every target bar!
+    assert raw_max_freeze_us >= 70000
+    assert mit_max_freeze_us < 22000
+    assert raw_max_vblank_jump >= 80.0
+    assert mit_max_vblank_jump < 28.0
+    assert raw_max_vblank_jump >= mit_max_vblank_jump * 2.5
+    assert exact_clicks == 20 && max_click_err == 0.0
+    assert raw_final_err > 0.0 && mit_final_err == 0.0
+}

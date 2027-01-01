@@ -1,6 +1,6 @@
 namespace tele_core
 
-pub const TELE_VERSION: str = "0.1.1"
+pub const TELE_VERSION: str = "0.1.5"
 @derive(Copy, Show)
 pub enum CoreError { Config, Identity, Network, Host, Storage }
 
@@ -176,7 +176,7 @@ pub fn load_layout(home: str, local_key: str) -> tele_layout.LayoutCanvas needs 
             let displays = Vec.new<tele_layout.DisplayRect>()
             for d in n.displays {
                 displays.push(tele_layout.DisplayRect { id: d.id, x: d.x, y: d.y, width: d.width,
-                    height: d.height, scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual })
+                    height: d.height, scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual, coords_logical: true })
             }
             let _ = tele_layout.upsert_peer(mut canvas, tele_layout.PeerNode {
                 peer_key: n.peer_key.clone(), name: n.name.clone(), pos_x: n.pos_x, pos_y: n.pos_y,

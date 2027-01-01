@@ -125,12 +125,13 @@ test "focus resolves names and prefixes and UI toggles return to local" {
     assert a.owner == .Local
     assert tele_layout.set_peer_online(mut a.layout, id.to_hex(), false)
     assert handle_command(mut a, "focus 02", 11) == "peer is offline"
-    for code in [53u32, 1] {
-        let key = tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code, value: MOD_CTRL_ALT_MASK | 1 }
-        assert is_reclaim_input(key)
-        key.value = MOD_CTRL_ALT_MASK
-        assert !is_reclaim_input(key)
-    }
+    let esc = tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 1, value: MOD_CTRL_ALT_MASK | 1 }
+    assert is_reclaim_input(esc)
+    esc.value = MOD_CTRL_ALT_MASK
+    assert !is_reclaim_input(esc)
+    // P2-3: KEY_SLASH (53) must NOT falsely trigger reclaim on Ctrl+Option+/.
+    let slash = tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 53, value: MOD_CTRL_ALT_MASK | 1 }
+    assert !is_reclaim_input(slash)
 }
 
 test "one tap confirmation reads both live JSON formats and preserves six digits" {
@@ -190,4 +191,208 @@ test "pair prompt retries invalid answers and treats EOF as cancellation" {
         assert std.sys.Stdio.Capture.stdout_text()? == "${prompt}${prompt}"
         assert prompt_pair(info).ok() == .Some(false)
     }
+}
+
+priv fn peer_only_left_stereo(offset: u64) -> Vec<f32> {
+    let samples = Vec.filled<f32>(4096, 0.0)
+    let down = tele_spatial.generate_chirp(1, 48000, 24, 0.12)
+    for i in 0..down.len() {
+        samples[2 * (offset + i)] = down[i]
+        samples[2 * (offset + i + 12) + 1] = down[i]
+    }
+    samples
+}
+
+test "zeroconf initial ranging deduplicates initiator and handles muted responder mic" {
+    let low = device(1)
+    let high = device(2)
+    pair_devices(mut low, mut high)
+    // Lower PeerId does not auto-initiate; higher PeerId schedules 2 rounds on finish_pair.
+    low.tick(1000000)
+    assert low.ranging.is_none()
+    let h_high = tele_host.SimHost.new()
+    let h_low = tele_host.SimHost.new()
+    high.host_ops = []
+    high.net_ops = []
+    low.host_ops = []
+    low.net_ops = []
+
+    // Round 1 fires at 500ms+ after pairing.
+    high.tick(600000)
+    assert high.ranging.is_some()
+    execute_sim_host_ops(mut high, mut h_high)
+    assert h_high.transmissions.len() == 1
+    deliver(mut high, mut low, 605000)
+    assert low.ranging.is_some()
+    // Responder mic is muted: no audio arrives; 280ms fallback emits chirp(1) + phase 1 (t_peer_rx_us = 0).
+    low.tick(890000)
+    execute_sim_host_ops(mut low, mut h_low)
+    assert h_low.transmissions.len() == 1
+    deliver(mut low, mut high, 895000)
+    // Initiator hears only responder chirp(1) on stereo mic (left) with no self-echo or BLE RSSI.
+    high.on_audio(peer_only_left_stereo(200), 910000)
+    assert high.ranging.is_none()
+    low.tick(1200000)
+    assert low.ranging.is_none()
+
+    // Round 2 fires automatically 1.6s after Round 1 (at 2,200,000 us) and confirms .Left.
+    high.tick(2200000)
+    assert high.ranging.is_some()
+    execute_sim_host_ops(mut high, mut h_high)
+    assert h_high.transmissions.len() == 2
+    deliver(mut high, mut low, 2205000)
+    low.tick(2490000)
+    execute_sim_host_ops(mut low, mut h_low)
+    assert h_low.transmissions.len() == 2
+    deliver(mut low, mut high, 2495000)
+    high.on_audio(peer_only_left_stereo(200), 2510000)
+    assert high.ranging.is_none()
+    if high.spatial.placement(peer_num_id(low.local_id)) is .Some(p) {
+        assert p.source == .Acoustic && p.edge == .Left
+    } else { assert false }
+    if tele_layout.get_peer(high.layout, low.local_id.to_hex()) is .Some(n) {
+        assert n.pos_x == -1920
+    } else { assert false }
+}
+
+test "locate command and auto-position on schedule immediate ranging" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let key = b.local_id.to_hex()
+    assert handle_command(mut a, "locate", 100) == "ok"
+    a.tick(100)
+    assert a.ranging.is_some()
+    a.tick(2000000)
+    assert a.ranging.is_some()
+    a.tick(4000000)
+    assert a.ranging.is_none()
+    assert handle_command(mut a, "auto-position $key off", 4100000) == "ok"
+    assert handle_command(mut a, "locate $key", 4100001) == "auto-position disabled for peer"
+    assert handle_command(mut a, "locate", 4100002) == "no automatic peers"
+    assert handle_command(mut a, "auto-position $key on", 4200000) == "ok"
+    a.tick(4200000)
+    assert a.ranging.is_some()
+}
+
+test "remote control sets suppression bit, hides local cursor, restores on reclaim and watchdog" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let host = tele_host.SimHost.new()
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, x: 1800, y: 300, dx: 0, dy: 0, timestamp_us: 1000 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, x: 1919, y: 300, dx: 5, dy: 0, timestamp_us: 2000 })
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    execute_sim_host_ops(mut a, mut host)
+    assert host.capturing && (host.barrier_mask & tele_host.TELE_CAPTURE_SUPPRESS) != 0
+    assert !host.cursor_visible
+    // Single bare Esc forwards to remote peer (vim/dialog safety), does NOT reclaim.
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 1, value: 1, timestamp_us: 100000 })
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    // Triple-Esc within 600ms reclaims immediately and restores local cursor visibility + unsuppresses.
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 1, value: 1, timestamp_us: 300000 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 1, value: 1, timestamp_us: 550000 })
+    assert a.owner == .Local
+    execute_sim_host_ops(mut a, mut host)
+    assert (host.barrier_mask & tele_host.TELE_CAPTURE_SUPPRESS) == 0 && host.cursor_visible
+    assert host.cursor.x == 1919 && host.cursor.y == 300
+    // Re-enter and verify 2.5s watchdog auto-reclaim when remote peer stops echoing heartbeats.
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, x: 1919, y: 300, dx: 5, dy: 0, timestamp_us: 1000000 })
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    a.tick(1000000)
+    a.tick(1600000)
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    // Delivering heartbeat echo refreshes liveness!
+    deliver(mut a, mut b, 1605000)
+    deliver(mut b, mut a, 1610000)
+    a.tick(3800000)
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    // Silence > 2.5s after last echo (1610000 + 2500001 = 4110001) triggers automatic reclaim!
+    a.tick(4200000)
+    assert a.owner == .Local
+    execute_sim_host_ops(mut a, mut host)
+    assert (host.barrier_mask & tele_host.TELE_CAPTURE_SUPPRESS) == 0 && host.cursor_visible
+}
+
+test "seam crossing debounces micro-bounce and avoids premature interior crossing" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    // Crossing right at t=100000 places cursor at b:(4, 200).
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, x: 1919, y: 200, dx: 5, dy: 0, timestamp_us: 100000 })
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    // Immediate backward push within 80ms debounce does NOT bounce back to local.
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: -10, dy: 0, timestamp_us: 130000 })
+    assert a.owner == KvmOwner.RemoteControlling { peer_id: b.local_id }
+    assert a.cx == 0
+    // Deliberate push after 80ms cleanly returns to local!
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: -5, dy: 0, timestamp_us: 200000 })
+    assert a.owner == .Local
+    assert a.cx == 1915 && a.cy == 200
+}
+
+test "out-of-order PointerAbs drops stale packets and preserves click target" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    b.on_control(a.local_id, .KvmEnter { edge: 0, pos_norm_u16: 0, active_drag_window: 0, active_drag_files: false }, 100)
+    b.host_ops = []
+    let p101 = tele_proto.Datagram.new(101, 1010, .PointerAbs { x: 540, y: 300, display_id: 1 })
+    let p100 = tele_proto.Datagram.new(100, 1000, .PointerAbs { x: 500, y: 300, display_id: 1 })
+    let p102 = tele_proto.Datagram.new(102, 1020, .MouseButton { button: 0, pressed: true })
+    b.on_datagram(a.local_id, p101, 1015)
+    b.on_datagram(a.local_id, p100, 1016)
+    b.on_datagram(a.local_id, p102, 1025)
+    let host = tele_host.SimHost.new()
+    execute_sim_host_ops(mut b, mut host)
+    assert host.injected.len() == 2
+    assert host.injected[0].kind == tele_host.TELE_IN_POINTER_ABS && host.injected[0].x == 540 && host.injected[0].y == 300
+    assert host.injected[1].kind == tele_host.TELE_IN_BUTTON && host.injected[1].code == 0 && host.injected[1].value == 1
+    // Reconnecting + re-entering resets monotonic pointer sequence (e.g. after peer restart).
+    b.disconnect(a.local_id, 1500)
+    b.on_control(a.local_id, .KvmEnter { edge: 0, pos_norm_u16: 0, active_drag_window: 0, active_drag_files: false }, 2000)
+    b.host_ops = []
+    b.on_datagram(a.local_id, tele_proto.Datagram.new(1, 2010, .PointerAbs { x: 10, y: 20, display_id: 1 }), 2015)
+    execute_sim_host_ops(mut b, mut host)
+    assert host.injected.len() == 3 && host.injected[2].x == 10 && host.injected[2].y == 20
+}
+
+test "local reclaim escape hatch, primary cursor seeding, hot-plug clamp and multi-display bounds" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    // P2-5: Coordinator.new seeds local_x/local_y to center of primary display (not (0,0) hot-corner).
+    assert a.local_x == 960 && a.local_y == 540 && a.cx == 960 && a.cy == 540
+    // P0-6: is_reclaim_input even while .Local ALWAYS emits unsuppressed CaptureInput + visible Warp.
+    a.host_ops = []
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_RECLAIM, timestamp_us: 50 })
+    let host = tele_host.SimHost.new()
+    host.barrier_mask = tele_host.TELE_CAPTURE_SUPPRESS
+    host.cursor_visible = false
+    execute_sim_host_ops(mut a, mut host)
+    assert (host.barrier_mask & tele_host.TELE_CAPTURE_SUPPRESS) == 0 && host.cursor_visible
+    assert host.cursor.x == 960 && host.cursor.y == 540
+
+    // P1-8 & P1-7 & P2-5: negative-origin multi-display bounds_x/bounds_y, enter() edge display, and hot-unplug clamp.
+    let dual: Vec<tele_layout.DisplayRect> = [
+        tele_layout.DisplayRect { id: 1, x: 0, y: 0, width: 1728, height: 1117, scale_milli: 2000, coords_logical: true },
+        tele_layout.DisplayRect { id: 3, x: -1920, y: -314, width: 1920, height: 1080, scale_milli: 1000, coords_logical: true },
+    ]
+    assert a.update_local_displays(move dual)
+    let json = std.json.decode<std.json.Value>(a.build_ui_state_json())?
+    let local_peer = json.get("peers")?.at(0)?
+    assert local_peer.get("x")?.as_i64() == .Some(0) && local_peer.get("y")?.as_i64() == .Some(0)
+    assert local_peer.get("bounds_x")?.as_i64() == .Some(-1920) && local_peer.get("bounds_y")?.as_i64() == .Some(-314)
+    assert local_peer.get("width")?.as_i64() == .Some(3648) && local_peer.get("height")?.as_i64() == .Some(1431)
+    // Entering from Left edge (0) must warp onto the leftmost display (id=3 at x=-1920), not primary (x=0).
+    a.host_ops = []
+    a.on_control(b.local_id, .KvmEnter { edge: 0, pos_norm_u16: 0, active_drag_window: 0, active_drag_files: false }, 100)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.cursor.x == -1920 && host.cursor.y == -314 && host.cursor_visible
+    a.reclaim(false)
+    // Unplugging the secondary display while local cursor sits on it clamps local_x/local_y back to primary.
+    a.local_x = -500
+    a.local_y = 200
+    assert a.update_local_displays([tele_layout.DisplayRect { id: 1, x: 0, y: 0, width: 1728, height: 1117, scale_milli: 2000, coords_logical: true }])
+    assert a.local_x == 864 && a.local_y == 558
 }

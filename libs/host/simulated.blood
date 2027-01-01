@@ -232,7 +232,7 @@ pub fn SimHost.input_poll(mut h: SimHost, mut out_events: [TeleHostInputEvent]) 
 pub fn SimHost.input_inject(mut h: SimHost, ev: TeleHostInputEvent) fails { HostError } {
     h.require_open()?
     if ev.kind < TELE_IN_POINTER_MOTION || ev.kind > TELE_IN_KEY { fail HostError.Unsupported }
-    if (ev.kind == TELE_IN_KEY && ev.code >= 256) || (ev.kind == TELE_IN_BUTTON && ev.code > 7) {
+    if (ev.kind == TELE_IN_KEY && ev.code >= 256 && ev.code != 464) || (ev.kind == TELE_IN_BUTTON && ev.code > 7) {
         fail HostError.InvalidArg
     }
     h.injected.push(ev)

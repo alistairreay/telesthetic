@@ -1,4 +1,6 @@
 #import "../host_mac_internal.h"
+#import "../keymap_mac.h"
+#import <IOKit/hidsystem/IOLLEvent.h>
 #include <assert.h>
 #include <unistd.h>
 
@@ -59,6 +61,10 @@ static void input(uint32_t host) {
     }
     ev.code = 256;
     assert(tele_host_input_inject(host, &ev) == BAD);
+    ev.code = 464;
+    assert(!tele_host_input_inject(host, &ev));
+    ev.code = 465;
+    assert(tele_host_input_inject(host, &ev) == BAD);
     ev.kind = TELE_IN_BUTTON;
     ev.code = 8;
     assert(tele_host_input_inject(host, &ev) == BAD);
@@ -72,6 +78,245 @@ static void input(uint32_t host) {
     assert(!tele_host_park_window(host, 1, 1, 10, 20));
     assert(!tele_host_park_window(host, 1, 0, 10, 20));
     assert(tele_host_park_window(host, 0, 1, 0, 0) == BAD);
+}
+
+static void keymapAndSuppression(uint32_t host, TeleMacHost *h) {
+    assert(tele_mac_vk_to_evdev(0x00) == 30);  /* A */
+    assert(tele_mac_vk_to_evdev(0x01) == 31);  /* S */
+    assert(tele_mac_vk_to_evdev(0x24) == 28);  /* Return -> KEY_ENTER */
+    assert(tele_mac_vk_to_evdev(0x35) == 1);   /* Escape -> KEY_ESC */
+    assert(tele_mac_vk_to_evdev(0x33) == 14);  /* Delete -> KEY_BACKSPACE */
+    assert(tele_mac_vk_to_evdev(0x75) == 111); /* ForwardDelete -> KEY_DELETE */
+    assert(tele_mac_vk_to_evdev(0x31) == 57);  /* Space */
+    assert(tele_mac_vk_to_evdev(0x7B) == 105 && tele_mac_vk_to_evdev(0x7C) == 106); /* Left/Right */
+    assert(tele_mac_vk_to_evdev(0x7E) == 103 && tele_mac_vk_to_evdev(0x7D) == 108); /* Up/Down */
+    size_t nkeys = sizeof(TELE_MAC_KEYMAP) / sizeof(TELE_MAC_KEYMAP[0]);
+    assert(nkeys >= 100);
+    for (size_t i = 0; i < nkeys; i++) {
+        uint16_t vk = TELE_MAC_KEYMAP[i].mac_vk;
+        uint16_t ev = TELE_MAC_KEYMAP[i].evdev;
+        assert(tele_mac_vk_to_evdev(vk) == ev);
+        assert(tele_evdev_to_mac_vk(ev) == (int32_t)vk);
+    }
+    assert(tele_mac_vk_to_evdev(0xFF) == 0 && tele_evdev_to_mac_vk(0) == -1 && tele_evdev_to_mac_vk(999) == -1);
+
+    uint8_t sup = 9, dissoc = 9, hid = 9;
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT));
+    tele_mac_input_debug_state(h, &sup, &dissoc, &hid);
+    assert(sup == 0);
+
+    CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(120, 240), kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(move, kCGMouseEventDeltaX, 7);
+    CGEventSetIntegerValueField(move, kCGMouseEventDeltaY, -3);
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, move) == move);
+
+    CGEventRef keyA = CGEventCreateKeyboardEvent(NULL, 0x00, true);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyDown, keyA) == keyA);
+
+    TeleHostInputEvent out[16];
+    int32_t polled = tele_host_input_poll(host, out, 16);
+    assert(polled == 2);
+    assert(out[0].kind == TELE_IN_POINTER_MOTION && out[0].dx == 7 && out[0].dy == -3);
+    assert(out[1].kind == TELE_IN_KEY && out[1].code == 30 && (out[1].value & 1) == 1);
+
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT | TELE_CAPTURE_SUPPRESS));
+    tele_mac_input_debug_state(h, &sup, &dissoc, &hid);
+    assert(sup == 1);
+
+    CGEventRef drag = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDragged, CGPointMake(130, 245), kCGMouseButtonLeft);
+    CGEventSetIntegerValueField(drag, kCGMouseEventDeltaX, 10);
+    CGEventSetIntegerValueField(drag, kCGMouseEventDeltaY, 5);
+    CGEventRef click = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, CGPointMake(130, 245), kCGMouseButtonLeft);
+    CGEventRef scroll = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, -12, 4);
+    CGEventRef keyS = CGEventCreateKeyboardEvent(NULL, 0x01, true);
+    CGEventRef keySUp = CGEventCreateKeyboardEvent(NULL, 0x01, false);
+    CGEventRef flags = CGEventCreateKeyboardEvent(NULL, 0x38, true);
+    CGEventSetFlags(flags, kCGEventFlagMaskShift);
+    CGEventRef synth = CGEventCreateKeyboardEvent(NULL, 0x00, true);
+    CGEventSetIntegerValueField(synth, kCGEventSourceUserData, 0x54454c45494eLL);
+
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, move) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventLeftMouseDragged, drag) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventLeftMouseDown, click) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventScrollWheel, scroll) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyDown, keyS) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyUp, keySUp) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventFlagsChanged, flags) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyDown, synth) == synth);
+
+    polled = tele_host_input_poll(host, out, 16);
+    assert(polled == 7);
+    assert(out[0].kind == TELE_IN_POINTER_MOTION && out[0].dx == 7 && out[0].dy == -3);
+    assert(out[1].kind == TELE_IN_POINTER_MOTION && out[1].dx == 10 && out[1].dy == 5);
+    assert(out[2].kind == TELE_IN_BUTTON && out[2].code == 0 && out[2].value == 1);
+    assert(out[3].kind == TELE_IN_SCROLL);
+    assert(out[4].kind == TELE_IN_KEY && out[4].code == 31 && (out[4].value & 1) == 1);
+    assert(out[5].kind == TELE_IN_KEY && out[5].code == 31 && (out[5].value & 1) == 0);
+    assert(out[6].kind == TELE_IN_KEY && out[6].code == 42);
+
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT));
+    tele_mac_input_debug_state(h, &sup, &dissoc, &hid);
+    assert(sup == 0);
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, move) == move);
+
+    // P0-1: Command & modifier press/release via real NX_DEVICE* flags.
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT | TELE_CAPTURE_SUPPRESS));
+    (void)tele_host_input_poll(host, out, 16);
+    const struct { uint16_t vk; uint32_t evdev; CGEventFlags mask; } mods[] = {
+        {0x37, 125, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK},
+        {0x36, 126, kCGEventFlagMaskCommand | NX_DEVICERCMDKEYMASK},
+        {0x38, 42, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK},
+        {0x3B, 29, kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK},
+        {0x3A, 56, kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK},
+    };
+    for (size_t i = 0; i < sizeof mods / sizeof *mods; i++) {
+        CGEventRef dn = CGEventCreateKeyboardEvent(NULL, mods[i].vk, true);
+        CGEventSetFlags(dn, mods[i].mask);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, mods[i].vk, false);
+        CGEventSetFlags(up, 0);
+        assert(tele_mac_input_filter_event(h, kCGEventFlagsChanged, dn) == NULL);
+        assert(tele_mac_input_filter_event(h, kCGEventFlagsChanged, up) == NULL);
+        CFRelease(dn); CFRelease(up);
+    }
+    polled = tele_host_input_poll(host, out, 16);
+    assert(polled == 10);
+    for (size_t i = 0; i < 5; i++) {
+        assert(out[i * 2].kind == TELE_IN_KEY && out[i * 2].code == mods[i].evdev && (out[i * 2].value & 1) == 1);
+        assert(out[i * 2 + 1].kind == TELE_IN_KEY && out[i * 2 + 1].code == mods[i].evdev && (out[i * 2 + 1].value & 1) == 0);
+    }
+
+    // P2-4 CapsLock toggle tap + P2-1 floor(-0.5) + P2-2 NX_SYSDEFINED swallow.
+    CGEventRef caps = CGEventCreateKeyboardEvent(NULL, 0x39, true);
+    CGEventSetFlags(caps, kCGEventFlagMaskAlphaShift);
+    assert(tele_mac_input_filter_event(h, kCGEventFlagsChanged, caps) == NULL);
+    CGEventRef negMove = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(-0.5, -0.5), kCGMouseButtonLeft);
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, negMove) == NULL);
+    CGEventRef sysDef = CGEventCreate(NULL);
+    assert(tele_mac_input_filter_event(h, (CGEventType)14, sysDef) == NULL);
+    polled = tele_host_input_poll(host, out, 16);
+    assert(polled == 3);
+    assert(out[0].code == 58 && (out[0].value & 1) == 1 && out[1].code == 58 && (out[1].value & 1) == 0);
+    assert(out[2].kind == TELE_IN_POINTER_MOTION && out[2].x == -1 && out[2].y == -1);
+    CFRelease(caps); CFRelease(negMove); CFRelease(sysDef);
+
+    // P1-2: Held local button & key Up events pass through on !suppress -> suppress.
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT));
+    CGEventRef dDown = CGEventCreateKeyboardEvent(NULL, 0x02, true);
+    CGEventRef dUp = CGEventCreateKeyboardEvent(NULL, 0x02, false);
+    CGEventRef clickUp = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, CGPointMake(130, 245), kCGMouseButtonLeft);
+    assert(tele_mac_input_filter_event(h, kCGEventLeftMouseDown, click) == click);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyDown, dDown) == dDown);
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT | TELE_CAPTURE_SUPPRESS));
+    assert(tele_mac_input_filter_event(h, kCGEventLeftMouseUp, clickUp) == clickUp);
+    assert(tele_mac_input_filter_event(h, kCGEventLeftMouseUp, clickUp) == NULL);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyUp, dUp) == dUp);
+    assert(tele_mac_input_filter_event(h, kCGEventKeyUp, dUp) == NULL);
+    (void)tele_host_input_poll(host, out, 16);
+    CFRelease(dDown); CFRelease(dUp); CFRelease(clickUp);
+
+    // P0-6: Tap disabled while suppressed lifts suppression and enqueues TELE_IN_RECLAIM.
+    assert(tele_mac_input_filter_event(h, kCGEventTapDisabledByUserInput, move) == move);
+    tele_mac_input_debug_state(h, &sup, &dissoc, &hid);
+    assert(sup == 0);
+    polled = tele_host_input_poll(host, out, 16);
+    assert(polled == 1 && out[0].kind == TELE_IN_RECLAIM);
+    assert(!tele_host_input_set_capture(host, 0, 0));
+
+    CFRelease(move); CFRelease(keyA); CFRelease(drag); CFRelease(click);
+    CFRelease(scroll); CFRelease(keyS); CFRelease(keySUp); CFRelease(flags); CFRelease(synth);
+}
+
+static CGEventRef makeDockSwipe(CGEventType type, int64_t motion, double progress, int64_t phase) {
+    CGEventRef ev = CGEventCreate(NULL);
+    CGEventSetType(ev, type);
+    CGEventSetIntegerValueField(ev, (CGEventField)110, 23);
+    CGEventSetIntegerValueField(ev, (CGEventField)123, motion);
+    CGEventSetDoubleValueField(ev, (CGEventField)124, progress);
+    CGEventSetIntegerValueField(ev, (CGEventField)132, phase);
+    return ev;
+}
+
+static void gesturesAndSelfHeal(uint32_t host, TeleMacHost *h) {
+    TeleHostInputEvent out[16];
+    uint8_t sup = 9, dissoc = 9, hid = 9;
+    unsigned heals = 0;
+    double ax = 0, ay = 0;
+    // Unsuppressed: 29/30/31/32/14 and unknown types pass through without throwing.
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT));
+    (void)tele_host_input_poll(host, out, 16);
+    const unsigned types[] = {14, 18, 19, 20, 29, 30, 31, 32, 33, 99};
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+        CGEventRef ev = CGEventCreate(NULL);
+        CGEventSetType(ev, (CGEventType)types[i]);
+        assert(tele_mac_input_filter_event(h, (CGEventType)types[i], ev) == ev);
+        CFRelease(ev);
+    }
+    assert(tele_host_input_poll(host, out, 16) == 0);
+
+    // Suppressed: warp anchor, swallow ALL non-standard types (no leak, no exception).
+    assert(!tele_host_cursor_warp(host, 400, 300, 0));
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT | TELE_CAPTURE_SUPPRESS));
+    tele_mac_input_debug_heal(h, &heals, &ax, &ay);
+    assert(ax == 400.0 && ay == 300.0);
+    unsigned baseHeals = heals;
+    for (size_t i = 0; i < sizeof types / sizeof *types; i++) {
+        CGEventRef ev = CGEventCreate(NULL);
+        CGEventSetType(ev, (CGEventType)types[i]);
+        assert(tele_mac_input_filter_event(h, (CGEventType)types[i], ev) == NULL);
+        CFRelease(ev);
+    }
+    assert(tele_host_input_poll(host, out, 16) == 0);
+
+    // 3-finger DockSwipe Up/Down/Left/Right emit once per swipe; duplicate type 29 End dedups.
+    const struct { int64_t motion; double prog; int expectDxSign, expectDySign; } swipes[] = {
+        {2, 0.40, 0, 1},   /* Up -> dy > 0 */
+        {2, -0.45, 0, -1}, /* Down -> dy < 0 */
+        {1, 0.50, -1, 0},  /* Left (SpaceRight) -> dx < 0 */
+        {1, -0.50, 1, 0},  /* Right (SpaceLeft) -> dx > 0 */
+    };
+    for (size_t i = 0; i < sizeof swipes / sizeof *swipes; i++) {
+        CGEventRef b = makeDockSwipe((CGEventType)30, swipes[i].motion, 0.0, 1);
+        CGEventRef c = makeDockSwipe((CGEventType)30, swipes[i].motion, swipes[i].prog, 2);
+        CGEventRef e = makeDockSwipe((CGEventType)30, swipes[i].motion, 0.0, 4);
+        CGEventRef dup = makeDockSwipe((CGEventType)29, swipes[i].motion, swipes[i].prog, 4);
+        assert(tele_mac_input_filter_event(h, (CGEventType)30, b) == NULL);
+        assert(tele_mac_input_filter_event(h, (CGEventType)30, c) == NULL);
+        assert(tele_mac_input_filter_event(h, (CGEventType)30, e) == NULL);
+        assert(tele_mac_input_filter_event(h, (CGEventType)29, dup) == NULL);
+        CFRelease(b); CFRelease(c); CFRelease(e); CFRelease(dup);
+        assert(tele_host_input_poll(host, out, 16) == 1);
+        assert(out[0].kind == TELE_IN_GESTURE && out[0].code == 31u && out[0].value == (uint32_t)NSEventPhaseEnded);
+        assert((swipes[i].expectDxSign < 0 ? out[0].dx < 0 : swipes[i].expectDxSign > 0 ? out[0].dx > 0 : out[0].dx == 0));
+        assert((swipes[i].expectDySign < 0 ? out[0].dy < 0 : swipes[i].expectDySign > 0 ? out[0].dy > 0 : out[0].dy == 0));
+    }
+    // Cancelled swipe emits nothing.
+    CGEventRef cb = makeDockSwipe((CGEventType)30, 2, 0.3, 1);
+    CGEventRef cc = makeDockSwipe((CGEventType)30, 2, 0.0, 8);
+    assert(tele_mac_input_filter_event(h, (CGEventType)30, cb) == NULL);
+    assert(tele_mac_input_filter_event(h, (CGEventType)30, cc) == NULL);
+    CFRelease(cb); CFRelease(cc);
+    assert(tele_host_input_poll(host, out, 16) == 0);
+
+    // Drift detection while suppressed triggers self-heal; tiny jitter <= 1.5px does not.
+    tele_mac_input_debug_heal(h, &baseHeals, NULL, NULL);
+    CGEventRef near = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(400.5, 299.5), kCGMouseButtonLeft);
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, near) == NULL);
+    tele_mac_input_debug_heal(h, &heals, NULL, NULL);
+    assert(heals == baseHeals);
+    CGEventRef drift = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(430.0, 320.0), kCGMouseButtonLeft);
+    assert(tele_mac_input_filter_event(h, kCGEventMouseMoved, drift) == NULL);
+    tele_mac_input_debug_heal(h, &heals, NULL, NULL);
+    assert(heals == baseHeals + 1);
+    CFRelease(near); CFRelease(drift);
+    (void)tele_host_input_poll(host, out, 16);
+
+    // Unsuppressing ALWAYS restores visible cursor state.
+    assert(!tele_host_input_set_capture(host, 1, TELE_CAPTURE_EDGE_LEFT));
+    tele_mac_input_debug_state(h, &sup, &dissoc, &hid);
+    assert(sup == 0 && dissoc == 0 && hid == 0);
+    CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+    if (sess) { assert(!h->headless ? tele_mac_cursor_is_visible() == 1 : hid == 0); CFRelease(sess); }
+    assert(!tele_host_input_set_capture(host, 0, 0));
 }
 
 static void video(uint32_t host) {
@@ -475,6 +720,8 @@ int main(void) {
         audio(host);
         TeleMacHost *h = tele_mac_host_acquire(host);
         assert(h && h->headless && !h->audio_sensor);
+        keymapAndSuppression(host, h);
+        gesturesAndSelfHeal(host, h);
         viewerLifetime(host,h);
         share(host, h->share.pasteboard);
         ui(host, h);

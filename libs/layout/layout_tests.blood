@@ -266,3 +266,50 @@ test "Retina seams preserve odd pixels and both normalized endpoints" {
     let odd = route_chained_crossing(c, "A", 99, 21, 1, 0, 1)
     assert odd[0].target_y == 1
 }
+
+test "multi-display logical Retina and 1x displays have zero phantom gap and 1:1 seams" {
+    let c = LayoutCanvas.new("mac")
+    let mac = PeerNode {
+        peer_key: "mac", name: "Mac", pos_x: 0, pos_y: 0,
+        displays: [
+            DisplayRect { id: 1, x: 0, y: 0, width: 1728, height: 1117, scale_milli: 2000, refresh_mhz: 120000, coords_logical: true },
+            DisplayRect { id: 3, x: 1728, y: -314, width: 1920, height: 1080, scale_milli: 1000, refresh_mhz: 75000, coords_logical: true },
+        ]
+    }
+    let ipad = PeerNode {
+        peer_key: "ipad", name: "iPad 3", pos_x: 0, pos_y: 0,
+        displays: [DisplayRect { id: 1, x: 0, y: 0, width: 1024, height: 768, scale_milli: 2000, refresh_mhz: 60000, coords_logical: true }]
+    }
+    // Verify Retina logical width is NOT double-divided and sits flush with external 1x monitor at x=1728.
+    assert mac.displays[0].logical_width() == 1728 && mac.displays[0].logical_height() == 1117
+    assert mac.displays[0].effective_scale_milli() == 2000
+    assert mac.displays[1].logical_x() == 1728 && mac.displays[1].logical_width() == 1920
+    assert upsert_peer(mut c, move mac)
+    assert upsert_peer(mut c, move ipad)
+    assert snap_peer_to_edge(mut c, "ipad", "mac", .Left, 0)
+    if get_peer(c, "ipad") is .Some(p) {
+        assert p.pos_x == -1024 && p.pos_y == 0
+        assert canvas_bounds(p).width() == 1024 && canvas_bounds(p).height() == 768
+    } else { assert false }
+    assert local_barrier_edge_mask(c) == EDGE_MASK_LEFT
+    let hop = detect_edge_crossing(c, "mac", 0, 700, -5, 0)
+    assert hop is .Some(_)
+    if hop is .Some(h) {
+        assert h.to_peer == "ipad" && h.exit_edge == .Left && h.entry_edge == .Right
+        assert h.target_x == 1023 && h.target_y == 700 && h.carry_dx == -4
+    }
+    assert detect_edge_crossing(c, "mac", 1727, 400, 5, 0) is .None
+    let back = detect_edge_crossing(c, "ipad", 1023, 700, 5, 0)
+    assert back is .Some(_)
+    if back is .Some(h) {
+        assert h.to_peer == "mac" && h.to_display_id == 1 && h.target_x == 0 && h.target_y == 700
+    }
+    // Snap iPad to the RIGHT of External (x=3648, y=-314) and cross at y=100 (414 pts below top of External).
+    assert snap_peer_to_edge(mut c, "ipad", "mac", .Right, 0)
+    if get_peer(c, "ipad") is .Some(p) { assert p.pos_x == 3648 && p.pos_y == -314 } else { assert false }
+    let right_hop = detect_edge_crossing(c, "mac", 3647, 100, 5, 0)
+    assert right_hop is .Some(_)
+    if right_hop is .Some(h) {
+        assert h.to_peer == "ipad" && h.target_x == 0 && h.target_y == 414 && h.carry_dx == 4
+    }
+}

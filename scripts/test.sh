@@ -70,4 +70,4 @@ echo '==> [6/7] Building the development CLI'
 echo '==> [7/7] Running CLI smoke checks'
 .build/telesthetic --version
 .build/telesthetic doctor
-.build/telesthetic daemon --headless --once --no-ble
+.build/telesthetic daemon --home "$tmp/smoke" --headless --once --no-ble

@@ -105,16 +105,20 @@ typedef struct TeleLinuxHost {
     TeleLinuxSessionKind session;
     uint32_t caps, next_id;
     uint64_t clipboard_gen;
-    uint8_t capture_active, uinput_ready, xi_active;
+    uint8_t capture_active, uinput_ready, xi_active, input_suppressed, has_iio;
     int32_t barrier_edge_mask;
     int evdev[32], inotify_fd, uinput_fd;
     TeleX11 x11;
     TeleHostInputEvent ring[512];
     size_t head, tail, count;
     uint64_t pressed_keys[16];
-    uint32_t pressed_buttons, captured_buttons;
-    int32_t cursor_x, cursor_y;
+    uint32_t pressed_buttons, captured_buttons, captured_modifiers;
+    int32_t cursor_x, cursor_y, last_abs_x, last_abs_y;
+    int64_t scroll_v_acc, scroll_h_acc;
+    int32_t scroll_v_detent, scroll_h_detent;
     uint8_t cursor_visible;
+    int32_t display_x, display_y;
+    uint32_t display_w, display_h;
     TeleHostWindowInfo parked[16], drag;
     struct { uint32_t id; char address[32]; int workspace; } hypr_windows[32];
 
@@ -132,6 +136,9 @@ typedef struct TeleLinuxHost {
     int (*pcm_close)(struct _snd_pcm *);
     long (*pcm_readi)(struct _snd_pcm *, void *, unsigned long);
     long (*pcm_writei)(struct _snd_pcm *, const void *, unsigned long);
+    int (*pcm_params)(struct _snd_pcm *, int, int, unsigned, unsigned, int, unsigned);
+    int (*pcm_prepare)(struct _snd_pcm *);
+    int (*pcm_recover)(struct _snd_pcm *, int, int);
     int (*pulse_read)(struct pa_simple *, void *, size_t, int *);
     int (*pulse_write)(struct pa_simple *, const void *, size_t, int *);
     void (*pulse_free)(struct pa_simple *);
@@ -410,6 +417,105 @@ static inline int tele_wl_paint(TeleLinuxViewer *v) {
     }
     close(fd);
     return ok;
+}
+
+typedef struct {
+    WProxy *proxy;
+    int32_t x, y, width, height, refresh, scale, transform;
+    int has_mode;
+} TeleWlOutput;
+
+typedef struct {
+    WDisplay *display;
+    WProxy *registry;
+    const WInterface *output_type;
+    WProxy *(*send)(WProxy *, uint32_t, const WInterface *, uint32_t, uint32_t, ...);
+    int (*listen)(WProxy *, WDispatch, const void *, void *);
+    int (*roundtrip)(WDisplay *);
+    void (*disconnect)(WDisplay *);
+    void (*destroy)(WProxy *);
+    TeleWlOutput outputs[16];
+    size_t count;
+} TeleWlOutputs;
+
+static inline int tele_wl_output_dispatch(const void *context, void *proxy, uint32_t op,
+                                          const WMessage *message, WArg *args) {
+    (void)message;
+    TeleWlOutputs *o = (TeleWlOutputs *)context;
+    if (proxy == o->registry) {
+        if (!op && !strcmp(args[1].s, "wl_output") && o->count < COUNT(o->outputs)) {
+            uint32_t ver = args[2].u >= 2u ? 2u : 1u;
+            WProxy *out = o->send(o->registry, 0, o->output_type, ver, 0,
+                                  args[0].u, args[1].s, ver, NULL);
+            if (out) {
+                TeleWlOutput *slot = &o->outputs[o->count++];
+                *slot = (TeleWlOutput){.proxy = out, .scale = 1, .refresh = 60000};
+                o->listen(out, tele_wl_output_dispatch, o, NULL);
+            }
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < o->count; ++i) {
+        TeleWlOutput *slot = &o->outputs[i];
+        if (proxy != slot->proxy) continue;
+        if (op == 0) {
+            slot->x = args[0].i;
+            slot->y = args[1].i;
+            slot->transform = args[7].i;
+        } else if (op == 1) {
+            if ((args[0].u & 1u) || !slot->has_mode) {
+                slot->width = args[1].i;
+                slot->height = args[2].i;
+                slot->refresh = args[3].i;
+                slot->has_mode = 1;
+            }
+        } else if (op == 3 && args[0].i > 0) {
+            slot->scale = args[0].i;
+        }
+        break;
+    }
+    return 0;
+}
+
+static inline size_t tele_wl_list_outputs(void *dl, TeleHostDisplayInfo *out, size_t cap) {
+    WDisplay *(*connect_display)(const char *);
+    if (!dl || !out || !cap) return 0;
+    TeleWlOutputs o = {0};
+    const WInterface *registry = dlsym(dl, "wl_registry_interface");
+    o.output_type = dlsym(dl, "wl_output_interface");
+    if (!registry || !o.output_type || !LOAD(dl, wl_display_connect, connect_display) ||
+        !LOAD(dl, wl_display_disconnect, o.disconnect) ||
+        !LOAD(dl, wl_display_roundtrip, o.roundtrip) ||
+        !LOAD(dl, wl_proxy_marshal_flags, o.send) ||
+        !LOAD(dl, wl_proxy_add_dispatcher, o.listen) ||
+        !LOAD(dl, wl_proxy_destroy, o.destroy) || !(o.display = connect_display(NULL))) return 0;
+    size_t n = 0;
+    o.registry = o.send((WProxy *)o.display, 1, registry, 1, 0, NULL);
+    if (o.registry && !o.listen(o.registry, tele_wl_output_dispatch, &o, NULL) &&
+        o.roundtrip(o.display) >= 0 && o.roundtrip(o.display) >= 0) {
+        for (size_t i = 0; i < o.count && n < cap; ++i) {
+            TeleWlOutput *s = &o.outputs[i];
+            if (!s->has_mode || s->width <= 0 || s->height <= 0) continue;
+            int32_t pw = (s->transform & 1) ? s->height : s->width;
+            int32_t ph = (s->transform & 1) ? s->width : s->height;
+            int32_t sc = s->scale > 0 && s->scale <= 16 ? s->scale : 1;
+            uint32_t w = (uint32_t)((pw + sc / 2) / sc);
+            uint32_t h = (uint32_t)((ph + sc / 2) / sc);
+            if (!w || !h || w > 16384 || h > 16384 || (uint64_t)w * h > 33554432u) continue;
+            out[n] = (TeleHostDisplayInfo){
+                .display_id = (uint32_t)(n + 1), .x = s->x, .y = s->y, .width = w, .height = h,
+                .scale_milli = (uint32_t)sc * 1000u,
+                .refresh_mhz = s->refresh > 0 ? (uint32_t)s->refresh : 60000u,
+                .is_primary = !n
+            };
+            ++n;
+        }
+    }
+    for (size_t i = 0; i < o.count; ++i)
+        if (o.outputs[i].proxy) o.destroy(o.outputs[i].proxy);
+    if (o.registry) o.destroy(o.registry);
+    o.disconnect(o.display);
+    return n;
 }
 #endif
 #endif

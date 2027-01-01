@@ -57,6 +57,22 @@ uint8_t tele_mac_pasteboard_types_are_private(NSArray<NSString *> *types);
 
 void tele_mac_input_init(TeleMacHost *);
 void tele_mac_input_shutdown(TeleMacHost *);
+void tele_mac_cursor_guard_delta(int delta);
+uint8_t tele_mac_cursor_is_visible(void);
+CGError tele_mac_cursor_show_all(void);
+CGPoint tele_mac_clamp_anchor(CGPoint p, const CGRect *bounds, unsigned count);
+int32_t tele_mac_ax_park_window(uint32_t wid, uint8_t park, CGPoint p);
+int32_t tele_mac_ax_drag_window(CGWindowID wid, CGRect initial, CGPoint a, CGPoint b,
+                                TeleHostWindowInfo *out, uint8_t *title, size_t cap);
+int32_t tele_mac_post_input_event(const TeleHostInputEvent *e, CGPoint *ioCursor, uint8_t buttons,
+                                  BOOL headless, int64_t marker);
+NSArray *tele_mac_windows(CGWindowID wid);
+CGRect tele_mac_window_frame(NSDictionary *info);
+id tele_mac_match_window(NSDictionary *info);
+CGEventRef tele_mac_input_filter_event(TeleMacHost *host, CGEventType type, CGEventRef event);
+void tele_mac_input_debug_state(TeleMacHost *host, uint8_t *suppress, uint8_t *dissociated, uint8_t *hidden);
+void tele_mac_input_debug_heal(TeleMacHost *host, unsigned *heal_count, double *anchor_x, double *anchor_y);
+void tele_mac_input_set_suppress_state(TeleMacHost *host, uint8_t suppress);
 void tele_mac_display_init(TeleMacHost *);
 void tele_mac_display_shutdown(TeleMacHost *);
 void tele_mac_viewer_init(TeleMacHost *);

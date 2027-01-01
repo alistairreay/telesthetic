@@ -127,7 +127,7 @@ pub fn detected_displays(host: tele_host.LiveHost) -> Vec<tele_layout.DisplayRec
     if (try host.list_displays()) is .Ok(list) {
         for d in list {
             rects.push(tele_layout.DisplayRect { id: d.display_id, x: d.x, y: d.y, width: d.width, height: d.height,
-                scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual != 0 })
+                scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual != 0, coords_logical: true })
         }
     }
     rects

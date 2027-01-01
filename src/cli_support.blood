@@ -113,7 +113,7 @@ priv fn offline(home: str) -> Coordinator needs { std.sys.Fs, std.sys.Env } fail
 }
 
 pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let response = send_ctl_command(home, "status", 600)
+    let response = send_ctl_command(home, "status", 1500)
     let json = response ?? cached_state(home) ?? ""
     if json.is_empty() {
         let .Ok(c) = try offline(home) else { return "{\"error\":\"cannot load offline state\"}" }
@@ -145,7 +145,7 @@ pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.E
 }
 
 pub fn command_cli(home: str, cmd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if send_ctl_command(home, cmd, 600) is .Some(reply) { return reply.clone() }
+    if send_ctl_command(home, cmd, 1500) is .Some(reply) { return reply.clone() }
     if cmd == "role" {
         let .Ok(cfg) = try load_config(.Some(home.clone())) else { return "cannot load offline state" }
         return cfg.role.clone()
@@ -225,4 +225,81 @@ pub fn pair_wait_cli(home: str, timeout_secs: u64, assume_yes: bool) -> Result<s
         if elapsed < 250 { std.sys.Clock.sleep(std.time.millis(250 - elapsed.to_i64())) }
     }
     .Err("Timed out waiting for a pairing request.")
+}
+
+priv fn exchange(home: str, cmd: str, timeout_ms: u32) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$home/ctl.cmd"
+    let reply = "$home/ctl.resp"
+    atomic_write(reply, "")?
+    atomic_write(path, cmd)?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < timeout_ms.to_u64() * 1000000 {
+        let result: Option<str> = try std.sys.Fs.read_text(reply)
+        if result is .Some(line) { if !line.is_empty() { return .Some(line.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    atomic_write(path, "")?
+    .None
+}
+
+pub fn send_ctl_command(home_dir: str, cmd: str, timeout_ms: u32) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let lock = try { std.sys.Fs.lock_path_within("$home_dir/ctl.lock", std.time.millis(timeout_ms.to_i64()))? } catch { std.sys.IoError { .. } => return .None }
+    let result = try exchange(home_dir, cmd, timeout_ms)
+    lock.release()
+    result.ok() ?? .None
+}
+
+pub fn collect_doctor_report() -> str needs { tele_host.HostFfi, tele_net.IrohFfi } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("version", TELE_VERSION)
+    w.field("os", os_name())
+    w.field("arch", arch_name())
+    let caps: u32 = 0
+    if (try tele_host.LiveHost.init(false)) is .Ok(h) {
+        caps = h.capabilities()
+        h.close_quiet()
+    } else if (try tele_host.LiveHost.init(true)) is .Ok(h) {
+        caps = h.capabilities()
+        h.close_quiet()
+    }
+    w.field("capabilities_mask", caps)
+    let status: tele_net.BleStatus = .Error
+    if (try tele_net.IrohEndpoint.create(tele_net.EndpointConfig { enable_ble: true })) is .Ok(ep) {
+        status = (try ep.ble_status()).ok() ?? tele_net.BleStatus.Error
+        ep.close_quiet()
+    }
+    w.field("ble_status", std.text.show(status))
+    w.key("capabilities")
+    w.begin_object()
+    w.field("input_capture", (caps & tele_host.TELE_CAP_INPUT_CAPTURE) != 0)
+    w.field("input_emulate", (caps & tele_host.TELE_CAP_INPUT_EMULATE) != 0)
+    w.field("screen_capture", (caps & tele_host.TELE_CAP_SCREEN_CAPTURE) != 0)
+    w.field("window_capture", (caps & tele_host.TELE_CAP_WINDOW_CAPTURE) != 0)
+    w.field("virtual_display", (caps & tele_host.TELE_CAP_VIRTUAL_DISPLAY) != 0)
+    w.field("hw_video_enc", (caps & tele_host.TELE_CAP_HW_VIDEO_ENC) != 0)
+    w.field("hw_video_dec", (caps & tele_host.TELE_CAP_HW_VIDEO_DEC) != 0)
+    w.field("ultrasonic_io", (caps & tele_host.TELE_CAP_ULTRASONIC_IO) != 0)
+    w.field("imu_sensor", (caps & tele_host.TELE_CAP_IMU_SENSOR) != 0)
+    w.field("clipboard", (caps & tele_host.TELE_CAP_CLIPBOARD) != 0)
+    w.field("file_dnd", (caps & tele_host.TELE_CAP_FILE_DND) != 0)
+    w.field("native_tray", (caps & tele_host.TELE_CAP_NATIVE_TRAY) != 0)
+    w.field("trackpad_gestures", (caps & tele_host.TELE_CAP_TRACKPAD_GEST) != 0)
+    w.end_object()
+    w.key("readiness")
+    w.begin_object()
+    w.field("sensor", (caps & tele_host.TELE_CAP_IMU_SENSOR) != 0)
+    w.field("ultrasonic_audio", (caps & tele_host.TELE_CAP_ULTRASONIC_IO) != 0)
+    w.field("screen_capture", (caps & tele_host.TELE_CAP_SCREEN_CAPTURE) != 0)
+    w.field("window_capture", (caps & tele_host.TELE_CAP_WINDOW_CAPTURE) != 0)
+    w.field("virtual_display", (caps & tele_host.TELE_CAP_VIRTUAL_DISPLAY) != 0)
+    let codecs = tele_host.TELE_CAP_HW_VIDEO_ENC | tele_host.TELE_CAP_HW_VIDEO_DEC
+    w.field("hw_codec", (caps & codecs) == codecs)
+    w.field("tile_neon_codec", true)
+    w.field("ble_transport", status == .Ready)
+    w.end_object()
+    w.end_object()
+    w.finish()
 }

@@ -321,6 +321,8 @@ priv fn Coordinator.play(mut c: Coordinator, i: u64, now: u64) {
 }
 
 pub fn Coordinator.tick(mut c: Coordinator, now: u64) {
+    c.tick_jitter_mitigation(now)
+    c.check_remote_liveness(now)
     if c.pending.is_some() && c.pairing.state is .Idle {
         if c.wait_since == 0 { c.wait_since = now }
         if now.saturating_sub(c.wait_since) >= c.pairing.timeout_us { c.cancel_pair() }
@@ -337,11 +339,57 @@ pub fn Coordinator.tick(mut c: Coordinator, now: u64) {
         if !c.streams[i].sending { c.play(i, now) }
     }
     c.pump_files(now)
-    if c.ranging is .Some(r) { if now.saturating_sub(r.started) > 1500000 { c.ranging = .None } }
+    if c.ranging is .Some(r) {
+        let elapsed = now.saturating_sub(r.started)
+        if !r.initiator {
+            if !r.responded && elapsed >= 280000 {
+                let updated = Ranging { responded: true, ..r }
+                c.ranging = .Some(updated)
+                c.host_ops.push(.TransmitUltrasonic(chirp(1)))
+                c.send(r.id, .UltrasonicPing { round_id: r.round, phase: 1, t_self_echo_us: 0,
+                    t_peer_rx_us: 0, azimuth_mdeg: 0, snr_db_x10: 0 }, now)
+            } else if (r.responded && elapsed >= 500000) || elapsed > 1500000 {
+                c.ranging = .None
+            }
+        } else if elapsed >= 900000 && r.received > 0 && r.bearing.valid && r.bearing.confidence >= 0.35 {
+            c.commit_range(r)
+            c.ranging = .None
+        } else if elapsed > 1500000 {
+            c.ranging = .None
+        }
+    }
+    if c.ranging.is_none() {
+        let i: u64 = 0
+        while i < c.pending_locates.len() {
+            let item = c.pending_locates[i]
+            let online = if tele_layout.get_peer(c.layout, item.id.to_hex()) is .Some(n) { n.online } else { false }
+            if !c.automatic(item.id) || !c.trust.is_trusted(item.id) || !online {
+                let _ = c.pending_locates.try_remove(i)
+                continue
+            }
+            if now >= item.next_us {
+                if item.rounds_left <= 1 {
+                    let _ = c.pending_locates.try_remove(i)
+                } else {
+                    c.pending_locates[i].rounds_left = item.rounds_left - 1
+                    c.pending_locates[i].next_us = now + 1600000
+                }
+                c.start_ranging(item.id, .None, now)
+                break
+            }
+            i += 1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PendingLocate {
+    id: tele_proto.PeerId, rounds_left: u8, next_us: u64
 }
 
 priv struct Ranging {
     id: tele_proto.PeerId, round: u32, started: u64, initiator: bool,
+    responded: bool = false, other_replied: bool = false,
     local_echo: u64 = 0, received: u64 = 0, other_echo: u64 = 0, other_rx: u64 = 0,
     cue: Option<tele_spatial.MotionCue> = .None,
     bearing: tele_spatial.AoaResult = tele_spatial.AoaResult {}, snr: f32 = 0.0, other_snr: f32 = 0.0
@@ -349,15 +397,45 @@ priv struct Ranging {
 
 priv fn chirp(slot: u32) -> Vec<f32> { tele_spatial.generate_chirp(slot, 48000, 24, 0.12) }
 
-priv fn Coordinator.motion(mut c: Coordinator, id: tele_proto.PeerId, event: tele_spatial.MotionEvent, now: u64) {
+priv fn Coordinator.start_ranging(mut c: Coordinator, id: tele_proto.PeerId, cue: Option<tele_spatial.MotionCue>, now: u64) {
     if c.ranging.is_some() || !c.automatic(id) { return }
-    if event is .TriggerUltrasonicRanging(cue) {
-        let round = c.next_id()
-        c.ranging = .Some(Ranging { id, round, started: now, initiator: true, cue: .Some(cue) })
-        c.send(id, .UltrasonicPing { round_id: round, phase: 0, t_self_echo_us: 0,
-            t_peer_rx_us: 0, azimuth_mdeg: 0, snr_db_x10: 0 }, now)
-        c.host_ops.push(.TransmitUltrasonic(chirp(0)))
+    let round = c.next_id()
+    c.ranging = .Some(Ranging { id, round, started: now, initiator: true, cue })
+    c.send(id, .UltrasonicPing { round_id: round, phase: 0, t_self_echo_us: 0,
+        t_peer_rx_us: 0, azimuth_mdeg: 0, snr_db_x10: 0 }, now)
+    c.host_ops.push(.TransmitUltrasonic(chirp(0)))
+}
+
+pub fn Coordinator.schedule_locate(mut c: Coordinator, id: tele_proto.PeerId, now: u64, force: bool) {
+    if c.config.headless || !c.automatic(id) { return }
+    let .Some(p) = c.trust.lookup(id) else { return }
+    if !p.allow_spatial { return }
+    if !force {
+        if c.local_id.to_hex() <= id.to_hex() { return }
+        if c.spatial.placement(peer_num_id(id)) is .Some(pl) {
+            if pl.source == .Acoustic { return }
+        }
     }
+    let start = if force { now } else { now + 500000 }
+    for item in mut c.pending_locates {
+        if item.id == id {
+            item.rounds_left = 2
+            item.next_us = start
+            return
+        }
+    }
+    c.pending_locates.push(PendingLocate { id, rounds_left: 2, next_us: start })
+}
+
+priv fn Coordinator.motion(mut c: Coordinator, id: tele_proto.PeerId, event: tele_spatial.MotionEvent, now: u64) {
+    if event is .TriggerUltrasonicRanging(cue) { c.start_ranging(id, .Some(cue), now) }
+}
+
+pub fn Coordinator.has_auto_spatial_peer(c: Coordinator) -> bool {
+    for p in c.trust.peers_view() {
+        if p.allow_spatial && c.automatic(p.peer_id) { return true }
+    }
+    false
 }
 
 pub fn Coordinator.on_sensor(mut c: Coordinator, s: tele_host.TeleHostSensorSample) {
@@ -388,9 +466,19 @@ priv fn Coordinator.observe(mut c: Coordinator, id: tele_proto.PeerId, obs: tele
     let .Some(edge) = tele_layout.Edge.from_u8(p.edge.to_u8()) else { return }
     let key = c.local_id.to_hex()
     let .Some(n) = tele_layout.get_peer(c.layout, key) else { return }
-    let b = tele_layout.canvas_bounds(n)
-    let span = if edge == .Left || edge == .Right { b.height() } else { b.width() }
-    let offset = (p.offset_ratio * span.to_f64()).to_i32()
+    let eb = tele_layout.edge_bounds(n, edge)
+    let span = if edge == .Left || edge == .Right { eb.height() } else { eb.width() }
+    let raw_offset = (p.offset_ratio * span.to_f64()).to_i32()
+    let offset = raw_offset
+    if tele_layout.get_peer(c.layout, id.to_hex()) is .Some(peer_node) {
+        let pb = tele_layout.local_logical_bounds(peer_node)
+        let pspan = if edge == .Left || edge == .Right { pb.height() } else { pb.width() }
+        if span > pspan && raw_offset >= 0 {
+            offset = std.num.clamp(raw_offset, 0, span - pspan)
+        } else if span >= 1 && pspan >= 1 {
+            offset = std.num.clamp(raw_offset, -(pspan - 1), span - 1)
+        }
+    }
     if tele_layout.apply_spatial_update(mut c.layout, id.to_hex(), key, edge, offset) { c.changed() }
 }
 
@@ -403,7 +491,8 @@ pub fn Coordinator.ping(mut c: Coordinator, id: tele_proto.PeerId, p: tele_proto
     }
     let .Some(r) = c.ranging else { return }
     if r.id != id || r.round != round_id || phase != 1 || !r.initiator { return }
-    let updated = Ranging { other_echo: t_self_echo_us, other_rx: t_peer_rx_us, other_snr: snr_db_x10.to_f32() / 10.0, ..r }
+    let updated = Ranging { other_echo: t_self_echo_us, other_rx: t_peer_rx_us,
+        other_snr: snr_db_x10.to_f32() / 10.0, other_replied: true, ..r }
     c.finish_range(updated, now)
 }
 
@@ -427,27 +516,49 @@ pub fn Coordinator.on_audio(mut c: Coordinator, stereo: [f32], stamp: u64) {
         if end >= start + 16 {
             next.bearing = tele_spatial.estimate_stereo_azimuth_deg(stereo[start * 2..end * 2], 48000, 0.12)
         }
-        if !r.initiator { c.host_ops.push(.TransmitUltrasonic(chirp(1))) }
+        if !r.initiator && !next.responded {
+            next.responded = true
+            c.host_ops.push(.TransmitUltrasonic(chirp(1)))
+        }
     }
     c.finish_range(next, stamp)
 }
 
-priv fn Coordinator.finish_range(mut c: Coordinator, r: Ranging, now: u64) {
-    c.ranging = .Some(r.clone())
-    if r.local_echo == 0 || r.received == 0 { return }
-    if !r.initiator {
-        c.send(r.id, .UltrasonicPing { round_id: r.round, phase: 1, t_self_echo_us: r.local_echo,
-            t_peer_rx_us: r.received, azimuth_mdeg: (r.bearing.azimuth_deg * 1000.0).to_i32(),
-            snr_db_x10: (r.snr * 10.0).to_i32() }, now)
-    } else if r.other_echo == 0 { return }
-    let range = tele_spatial.compute_twr_distance_m(r.local_echo.to_f64() / 1000000.0,
-        r.other_rx.to_f64() / 1000000.0, r.other_echo.to_f64() / 1000000.0,
-        r.received.to_f64() / 1000000.0, 0.0, r.snr, r.other_snr)
+priv fn Coordinator.commit_range(mut c: Coordinator, r: Ranging) {
+    let range = if r.local_echo > 0 && r.received > 0 && r.other_echo > 0 && r.other_rx > 0 {
+        tele_spatial.compute_twr_distance_m(r.local_echo.to_f64() / 1000000.0,
+            r.other_rx.to_f64() / 1000000.0, r.other_echo.to_f64() / 1000000.0,
+            r.received.to_f64() / 1000000.0, 0.0, r.snr, r.other_snr)
+    } else { tele_spatial.TwrResult {} }
     let obs = tele_spatial.Observation { range, bearing: r.bearing, motion: r.cue }
     if c.paths.health(r.id) is .Some(h) {
         if h.ble_rssi_dbm > -127 { obs.rssi_dbm = .Some(h.ble_rssi_dbm.to_f32()) }
     }
+    if !obs.range.valid && r.received > 0 && r.bearing.valid && r.bearing.confidence >= 0.35 {
+        let dist = if obs.rssi_dbm is .Some(dbm) {
+            std.num.clamp(std.f64.pow(10.0, (-59.0 - dbm.to_f64()) / 20.0), 0.15, 3.0)
+        } else { 0.55 }
+        obs.range = tele_spatial.TwrResult { valid: true, distance_m: dist, confidence: 0.45 }
+    }
     c.observe(r.id, obs)
+}
+
+priv fn Coordinator.finish_range(mut c: Coordinator, r: Ranging, now: u64) {
+    c.ranging = .Some(r.clone())
+    if !r.initiator {
+        if r.local_echo == 0 || r.received == 0 { return }
+        c.send(r.id, .UltrasonicPing { round_id: r.round, phase: 1, t_self_echo_us: r.local_echo,
+            t_peer_rx_us: r.received, azimuth_mdeg: (r.bearing.azimuth_deg * 1000.0).to_i32(),
+            snr_db_x10: (r.snr * 10.0).to_i32() }, now)
+        c.commit_range(r)
+        c.ranging = .None
+        return
+    }
+    if !r.other_replied { return }
+    let two_way = r.local_echo > 0 && r.received > 0 && r.other_echo > 0 && r.other_rx > 0
+    let one_way = r.received > 0 && r.bearing.valid && r.bearing.confidence >= 0.35
+    if !two_way && !one_way { return }
+    c.commit_range(r)
     c.ranging = .None
 }
 
