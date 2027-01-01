@@ -3111,6 +3111,7 @@ dependencies = [
  "futures-lite",
  "iroh",
  "iroh-ble-transport",
+ "libc",
  "tokio",
 ]
 

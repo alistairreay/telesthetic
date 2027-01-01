@@ -110,7 +110,7 @@ for cc in clang-23 clang-22 clang-21 clang; do
   gcc=$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")
   cat > "$tmp/wrapper" <<WRAPPER
 #!/usr/bin/env bash
-exec $cc -Qunused-arguments --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
+exec $cc -Qunused-arguments -U_TIME_BITS --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
   -B$gcc -L$gcc -B/usr/arm-linux-gnueabihf/lib -L/usr/arm-linux-gnueabihf/lib \\
   -B/usr/lib/arm-linux-gnueabihf -L/usr/lib/arm-linux-gnueabihf \\
   -isystem /usr/arm-linux-gnueabihf/include -fuse-ld=$ld "\$@"

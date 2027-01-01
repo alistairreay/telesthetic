@@ -65,11 +65,227 @@ pub fn role_to_flag(role: str) -> u32 {
     if role == ROLE_RECEIVE_ONLY { 1 } else if role == ROLE_CONTROL_ONLY { 2 } else { 0 }
 }
 
+pub fn Coordinator.capture(mut c: Coordinator) {
+    if !role_allows_capture(c.config.role) {
+        c.host_ops.push(.CaptureInput { active: false, mask: 0 })
+        return
+    }
+    let edges = tele_layout.local_barrier_edge_mask(c.layout).to_i32()
+    let suppress = c.owner is .RemoteControlling { .. }
+    let mask = if suppress { edges | tele_host.TELE_CAPTURE_SUPPRESS } else { edges }
+    c.host_ops.push(.CaptureInput { active: edges != 0 || suppress, mask })
+}
+
+pub fn Coordinator.set_away_mode(mut c: Coordinator, enabled: bool, now: u64) {
+    if !enabled { c.close_viewers(now) }
+    c.away_mode = enabled
+    let _ = c.away.set_away_from_desk(enabled, now)
+    c.refresh_away()
+    c.dirty = true
+}
+
+pub fn Coordinator.refresh_away(mut c: Coordinator) {
+    let changed = false
+    for p in c.trust.peers_view() {
+        let away = c.away_mode || c.paths.is_away_from_desk(p.peer_id)
+        let key = p.peer_id.to_hex()
+        if tele_layout.get_peer(c.layout, key) is .Some(n) {
+            if n.away_from_desk != away {
+                let _ = tele_layout.set_peer_away(mut c.layout, key, away)
+                if away && p.peer_id == c.active() { c.reclaim(true) }
+                changed = true
+            }
+        }
+    }
+    if changed {
+        c.capture()
+        c.dirty = true
+    }
+}
+
 pub fn is_reclaim_input(e: tele_host.TeleHostInputEvent) -> bool {
     if e.kind == tele_host.TELE_IN_RECLAIM { return true }
     if e.kind != tele_host.TELE_IN_KEY || (e.value & 1) == 0 { return false }
-    let escape = if std.os.macos() { 53u32 } else { 1u32 }
-    e.code == escape || ((e.code == 53 || e.code == 1) && (e.value & MOD_CTRL_ALT_MASK) == MOD_CTRL_ALT_MASK)
+    e.code == 1 && (e.value & MOD_CTRL_ALT_MASK) == MOD_CTRL_ALT_MASK
+}
+
+@overflow(wrap)
+priv fn seq_is_newer(seq: u32, last: u32) -> bool {
+    let diff = seq - last
+    diff > 0 && diff < 2147483648
+}
+
+pub fn Coordinator.accept_pointer_seq(mut c: Coordinator, id: tele_proto.PeerId, seq: u32) -> bool {
+    let pid = peer_num_id(id)
+    if c.pointer_seq.lookup(pid) is .Some(last) {
+        if !seq_is_newer(seq, last) { return false }
+    }
+    c.pointer_seq.insert(pid, seq)
+    true
+}
+
+pub fn Coordinator.reset_pointer_seq(mut c: Coordinator, id: tele_proto.PeerId) {
+    let _ = c.pointer_seq.remove(peer_num_id(id))
+}
+
+pub fn Coordinator.seed_local_cursor(mut c: Coordinator) {
+    let .Some(n) = tele_layout.get_peer(c.layout, c.local_id.to_hex()) else { return }
+    if n.displays.is_empty() { return }
+    let d = n.displays[0]
+    for item in n.displays {
+        if item.x == 0 && item.y == 0 && !item.is_virtual {
+            d = item
+            break
+        }
+    }
+    let x = d.x.saturating_add((d.width / 2).to_i32())
+    let y = d.y.saturating_add((d.height / 2).to_i32())
+    c.local_x = x
+    c.local_y = y
+    if c.owner == .Local { c.cx = x; c.cy = y }
+}
+
+pub fn Coordinator.update_local_displays(mut c: Coordinator, move rects: Vec<tele_layout.DisplayRect>) -> bool {
+    if rects.is_empty() { return false }
+    let key = c.local_id.to_hex()
+    let .Some(n) = tele_layout.get_peer(c.layout, key) else { return false }
+    if n.displays == rects { return false }
+    let _ = tele_layout.set_peer_displays(mut c.layout, key, move rects)
+    let .Some(updated) = tele_layout.get_peer(c.layout, key) else { return false }
+    let inside = for d in updated.displays {
+        if d.contains_native(c.local_x, c.local_y) { break true }
+    } else { false }
+    if !inside { c.seed_local_cursor() }
+    c.changed()
+    true
+}
+
+pub fn enter_display(n: tele_layout.PeerNode, edge: u8, display_id: u32) -> Option<tele_layout.DisplayRect> {
+    if n.displays.is_empty() { return .None }
+    if display_id != 0 {
+        for d in n.displays { if d.id == display_id { return .Some(d) } }
+    }
+    if tele_layout.Edge.from_u8(edge) is .Some(e) {
+        let eb = tele_layout.edge_bounds(n, e)
+        for d in n.displays {
+            let lx = d.logical_x().saturating_add(n.pos_x)
+            let ly = d.logical_y().saturating_add(n.pos_y)
+            let touches = match e {
+                .Left => lx == eb.min_x,
+                .Right => lx.saturating_add(d.logical_width()) == eb.max_x,
+                .Top => ly == eb.min_y,
+                .Bottom => ly.saturating_add(d.logical_height()) == eb.max_y,
+            }
+            if touches { return .Some(d) }
+        }
+    }
+    .Some(n.displays[0])
+}
+
+pub fn Coordinator.check_triple_escape(mut c: Coordinator, e: tele_host.TeleHostInputEvent) -> bool {
+    if !(c.owner is .RemoteControlling { .. }) {
+        c.esc_count = 0
+        return false
+    }
+    if e.kind != tele_host.TELE_IN_KEY || (e.value & 1) == 0 { return false }
+    if e.code != 1 {
+        c.esc_count = 0
+        return false
+    }
+    let t = e.timestamp_us
+    if c.esc_count >= 2 && t.saturating_sub(c.esc_t0) <= 600000 {
+        c.esc_count = 0
+        c.esc_t0 = 0
+        c.esc_t1 = 0
+        return true
+    }
+    c.esc_t0 = c.esc_t1
+    c.esc_t1 = t
+    if c.esc_count < 2 { c.esc_count += 1 }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum ReclaimCursor { RestoreLocal, KeepForCrossing }
+
+pub fn Coordinator.reclaim_inner(mut c: Coordinator, notify: bool, cursor: ReclaimCursor) {
+    if c.owner == .Local { return }
+    let was_remote = c.owner is .RemoteControlling { .. }
+    if c.owner is .ReceivingRemote { peer_id } { c.reset_pointer_seq(peer_id) }
+    if notify { c.control(c.active(), .KvmLeave { reason: 0 }) }
+    c.owner = .Local
+    c.smoother.deactivate()
+    c.settle.clear()
+    c.remote_seen_us = 0
+    c.remote_probe_us = 0
+    c.last_cross_us = 0
+    c.esc_count = 0
+    c.dirty = true
+    c.host_ops.push(.ReleaseAllInput)
+    c.capture()
+    if was_remote && cursor == .RestoreLocal {
+        c.cx = c.local_x
+        c.cy = c.local_y
+        c.host_ops.push(.Warp { x: c.local_x, y: c.local_y, visible: true })
+    }
+    c.host_ops.push(.ShowEdgeGlow { edge_mask: 0, intensity: 0.0 })
+}
+
+pub fn Coordinator.check_remote_liveness(mut c: Coordinator, now: u64) {
+    let .RemoteControlling { peer_id } = c.owner else { return }
+    let on_desk = if tele_layout.get_peer(c.layout, peer_id.to_hex()) is .Some(n) {
+        tele_layout.is_on_desk(n)
+    } else { false }
+    if !on_desk {
+        c.return_window(now)
+        c.reclaim(true)
+        return
+    }
+    if c.remote_seen_us == 0 {
+        c.remote_seen_us = now
+        c.remote_probe_us = now
+        return
+    }
+    if now.saturating_sub(c.remote_seen_us) > 2500000 {
+        c.return_window(now)
+        c.reclaim(true)
+        return
+    }
+    if now.saturating_sub(c.remote_probe_us) >= 500000 {
+        c.remote_probe_us = now
+        c.send(peer_id, .Heartbeat { tx_us: now, echo_us: 0, ble_rssi_dbm: -127, path_mask: 0 }, now)
+    }
+}
+
+pub fn Coordinator.cursor_display_id(c: Coordinator, key: str) -> u32 {
+    let .Some(n) = tele_layout.get_peer(c.layout, key) else { return 0 }
+    for d in n.displays {
+        if d.contains_native(c.cx, c.cy) { return d.id }
+    }
+    if n.displays.is_empty() { 0 } else { n.displays[0].id }
+}
+
+pub fn Coordinator.has_online_peer(c: Coordinator) -> bool {
+    let local = c.local_id.to_hex()
+    for n in c.layout.peers {
+        if n.peer_key != local && tele_layout.is_on_desk(n) { return true }
+    }
+    false
+}
+
+pub fn Coordinator.at_local_edge_for(c: Coordinator, dx: i32, dy: i32) -> bool {
+    let .Some(n) = tele_layout.get_peer(c.layout, c.local_id.to_hex()) else { return true }
+    for d in n.displays {
+        if !d.contains_native(c.cx, c.cy) { continue }
+        let right = d.x.to_i64() + d.width.to_i64() - 1
+        let bottom = d.y.to_i64() + d.height.to_i64() - 1
+        if dx < 0 && c.cx <= d.x { return true }
+        if dx > 0 && c.cx.to_i64() >= right { return true }
+        if dy < 0 && c.cy <= d.y { return true }
+        if dy > 0 && c.cy.to_i64() >= bottom { return true }
+        return false
+    }
+    true
 }
 
 priv fn Coordinator.focus_local(mut c: Coordinator, now: u64) {
@@ -124,15 +340,23 @@ pub fn Coordinator.focus_peer(mut c: Coordinator, query: str, now: u64) -> Resul
     if !n.online { return .Err("peer is offline") }
     if !p.allow_kvm { return .Err("peer does not allow KVM") }
     let name = p.name.clone()
+    let target_display: u32 = 0
     if !n.displays.is_empty() {
         let d = n.displays[0]
+        target_display = d.id
         c.cx = d.x.saturating_add((d.width / 2).to_i32())
         c.cy = d.y.saturating_add((d.height / 2).to_i32())
     }
-    if c.owner != (KvmOwner.RemoteControlling { peer_id: id }) { c.focus_local(now) }
+    if c.owner != (KvmOwner.RemoteControlling { peer_id: id }) { c.reclaim_inner(true, .KeepForCrossing) }
     c.owner = .RemoteControlling { peer_id: id }
+    c.remote_seen_us = 0
+    c.remote_probe_us = 0
+    c.last_cross_us = now
+    c.host_ops.push(.Warp { x: c.local_x, y: c.local_y, visible: false })
     c.control(id, .KvmEnter { edge: tele_proto.EDGE_RIGHT, pos_norm_u16: 32768,
         active_drag_window: 0, active_drag_files: false })
+    c.send(id, .PointerAbs { x: c.cx, y: c.cy, display_id: target_display }, now)
+    c.settle.on_send(now, target_display)
     c.capture()
     c.host_ops.push(.ShowEdgeGlow { edge_mask: tele_layout.Edge.Right.bit().to_u32(), intensity: 0.24 })
     c.catch_up(id)

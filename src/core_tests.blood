@@ -78,11 +78,10 @@ test "core requires both confirmations and deduplicates KVM" {
     execute_sim_host_ops(mut b, mut host)
     assert host.injected.len() == 5
     assert host.injected[1].code == 42
-    assert host.injected[2].dx == 8 && host.injected[2].dy == 4
+    assert host.injected[2].kind == tele_host.TELE_IN_POINTER_ABS && host.injected[2].x == 11 && host.injected[2].y == 204
     assert host.injected[3].code == 2 && host.injected[3].value == 1
     assert host.injected[4].y == -256
-    let esc: u32 = if std.os.macos() { 53 } else { 1 }
-    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: esc, value: 1 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 1, value: MOD_CTRL_ALT_MASK | 1 })
     assert a.owner == .Local
     deliver(mut a, mut b, 15)
     execute_sim_host_ops(mut b, mut host)

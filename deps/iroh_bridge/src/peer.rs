@@ -10,7 +10,7 @@ use iroh::{
 };
 use iroh_ble_transport::BlePeerPhase;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -40,7 +40,19 @@ pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub(crate) struct Peers {
     auth_map: HashMap<Id, bool>,
     active: HashMap<Id, Arc<Peer>>,
+    connecting: HashSet<Id>,
     stopped: bool,
+}
+
+struct ConnectingGuard {
+    state: Arc<State>,
+    id: Id,
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        self.state.peers.lock().unwrap().connecting.remove(&self.id);
+    }
 }
 
 impl Peers {
@@ -82,7 +94,11 @@ impl State {
         }
     }
 
-    pub async fn connect(self: &Arc<Self>, addr: EndpointAddr) -> Result<i32, i32> {
+    pub fn start_connect(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        addr: EndpointAddr,
+    ) -> Result<i32, i32> {
         let id = *addr.id.as_bytes();
         if addr.id == self.endpoint.id() {
             return Err(TELE_IROH_ERR_ARG);
@@ -92,13 +108,45 @@ impl State {
         }
         {
             let mut peers = self.peers.lock().unwrap();
+            if peers.stopped {
+                return Err(TELE_IROH_ERR_STATE);
+            }
             peers.authorize(id, true);
             if peers
                 .active
                 .get(&id)
                 .is_some_and(|p| p.conn.close_reason().is_none())
             {
-                return Ok(0);
+                return Ok(TELE_IROH_OK);
+            }
+            if !peers.connecting.insert(id) {
+                return Ok(TELE_IROH_OK);
+            }
+        }
+        let state = self.clone();
+        handle.spawn(async move {
+            let _guard = ConnectingGuard {
+                state: state.clone(),
+                id,
+            };
+            let _ = state.dial_authorized(addr).await;
+        });
+        Ok(TELE_IROH_OK)
+    }
+
+    async fn dial_authorized(self: &Arc<Self>, addr: EndpointAddr) -> Result<i32, i32> {
+        let id = *addr.id.as_bytes();
+        {
+            let peers = self.peers.lock().unwrap();
+            if peers.stopped || peers.auth_map.get(&id) == Some(&false) {
+                return Err(TELE_IROH_ERR_AUTH);
+            }
+            if peers
+                .active
+                .get(&id)
+                .is_some_and(|p| p.conn.close_reason().is_none())
+            {
+                return Ok(TELE_IROH_OK);
             }
         }
         let conn = timeout(Duration::from_secs(15), self.endpoint.connect(addr, ALPN))
@@ -109,6 +157,18 @@ impl State {
                 TELE_IROH_ERR_IO
             })?;
         self.register(conn)
+    }
+
+    pub async fn connect(self: &Arc<Self>, addr: EndpointAddr) -> Result<i32, i32> {
+        let id = *addr.id.as_bytes();
+        if addr.id == self.endpoint.id() {
+            return Err(TELE_IROH_ERR_ARG);
+        }
+        if !addr.addrs.is_empty() {
+            self.lookup.add_endpoint_info(addr.clone());
+        }
+        self.peers.lock().unwrap().authorize(id, true);
+        self.dial_authorized(addr).await
     }
 
     fn register(self: &Arc<Self>, conn: Connection) -> Result<i32, i32> {
@@ -149,24 +209,97 @@ impl State {
     }
 }
 
+const MAX_JITTER_SAMPLE_US: u32 = 150_000;
+const MAX_TX_GAP_US: u64 = 2_000_000;
+const MAX_RX_GAP_US: u64 = 2_500_000;
+const PROTO_VERSION: u8 = 1;
+const MIN_PROTO_DATAGRAM_LEN: usize = 14;
+
+pub(crate) fn parse_datagram_tx_us(data: &[u8]) -> Option<u64> {
+    if data.len() < MIN_PROTO_DATAGRAM_LEN
+        || data[0] != PROTO_VERSION
+        || !(1..=10).contains(&data[1])
+    {
+        return None;
+    }
+    let ts = u64::from_be_bytes(data[6..14].try_into().ok()?);
+    (ts > 0).then_some(ts)
+}
+
 #[derive(Default)]
-struct Metrics {
-    counters: TeleIrohPeerStats,
-    arrival: Option<Instant>,
-    spacing: Option<u32>,
+pub(crate) struct Metrics {
+    pub(crate) counters: TeleIrohPeerStats,
+    last_rx: Option<Instant>,
+    last_tx_us: Option<u64>,
+    has_dgram_jitter: bool,
+    last_rtt_us: Option<u32>,
+    last_rtt_at: Option<Instant>,
+    rtt_jitter_us: u32,
 }
 
 impl Metrics {
-    fn receive(&mut self, len: usize, now: Instant) {
+    pub(crate) fn receive(&mut self, data: &[u8], now: Instant) {
         let s = &mut self.counters;
         s.rx_datagrams = s.rx_datagrams.saturating_add(1);
-        s.bytes_rx += len as u64;
-        if let Some(last) = self.arrival.replace(now) {
-            let gap = micros(now.duration_since(last));
-            if let Some(prev) = self.spacing.replace(gap) {
-                s.jitter_us =
-                    ((15 * u64::from(s.jitter_us) + u64::from(gap.abs_diff(prev))) / 16) as u32;
+        s.bytes_rx += data.len() as u64;
+        let Some(tx_us) = parse_datagram_tx_us(data) else {
+            return;
+        };
+        if let (Some(prev_rx), Some(prev_tx)) = (self.last_rx, self.last_tx_us) {
+            let Some(dt_tx) = tx_us.checked_sub(prev_tx) else {
+                return;
+            };
+            if dt_tx == 0 {
+                return;
             }
+            let dt_rx = now.duration_since(prev_rx).as_micros().min(u64::MAX as u128) as u64;
+            self.last_rx = Some(now);
+            self.last_tx_us = Some(tx_us);
+            if dt_tx <= MAX_TX_GAP_US && dt_rx <= MAX_RX_GAP_US {
+                let transit_diff = dt_rx.abs_diff(dt_tx).min(u64::from(MAX_JITTER_SAMPLE_US));
+                // RFC 3550 Section 6.4.1 EWMA: J += (|D| - J) / 16 on attack;
+                // time-bounded slow decay (~2 s tau) so 120 Hz streams don't erase
+                // periodic 500 ms macOS AWDL bursts between dwells.
+                let prev_j = u64::from(s.jitter_us);
+                let next_j = if transit_diff >= prev_j {
+                    (15 * prev_j + transit_diff) / 16
+                } else {
+                    let delta = prev_j - transit_diff;
+                    let step = if dt_tx >= 125_000 {
+                        delta / 16
+                    } else {
+                        ((delta * dt_tx) / 2_000_000).max(u64::from(delta > 0))
+                    };
+                    prev_j - step
+                };
+                s.jitter_us = next_j as u32;
+                self.has_dgram_jitter = true;
+            }
+        } else {
+            self.last_rx = Some(now);
+            self.last_tx_us = Some(tx_us);
+        }
+    }
+
+    pub(crate) fn observe_rtt(&mut self, rtt_us: u32, now: Instant) {
+        if rtt_us == 0 {
+            return;
+        }
+        if let (Some(prev_rtt), Some(prev_at)) = (self.last_rtt_us, self.last_rtt_at) {
+            if now.duration_since(prev_at) < Duration::from_millis(200) && rtt_us == prev_rtt {
+                return;
+            }
+            // Skip the synthetic RFC 9002 initial 333ms RTT -> first real LAN RTT drop.
+            if !(prev_rtt == 333_000 && rtt_us < 100_000) {
+                let diff = rtt_us.abs_diff(prev_rtt).min(MAX_JITTER_SAMPLE_US);
+                self.rtt_jitter_us =
+                    ((15 * u64::from(self.rtt_jitter_us) + u64::from(diff)) / 16) as u32;
+            }
+        }
+        self.last_rtt_us = Some(rtt_us);
+        self.last_rtt_at = Some(now);
+        if !self.has_dgram_jitter {
+            self.counters.jitter_us = self.rtt_jitter_us;
         }
     }
 }
@@ -261,6 +394,10 @@ impl Peer {
                 .min(1_000_000)) as u32;
             }
         }
+        let mut m = self.metrics.lock().unwrap();
+        m.observe_rtt(s.rtt_us, Instant::now());
+        s.jitter_us = m.counters.jitter_us;
+        drop(m);
         if let Some(ble) = &self.state.ble {
             let remote = self.conn.remote_id();
             if let Some(dev) = ble.device_for_endpoint(&remote) {
@@ -286,7 +423,13 @@ impl Peer {
     async fn watch_paths(&self) {
         let mut events = self.conn.path_events();
         let mut mask = TELE_PATH_NONE;
+        let mut bound = self.state.endpoint.bound_sockets();
         loop {
+            let current_bound = self.state.endpoint.bound_sockets();
+            if current_bound != bound {
+                crate::qos::apply_voice_qos_to_bound_addrs(&current_bound);
+                bound = current_bound;
+            }
             let s = self.stats();
             if s.path_mask != mask {
                 mask = s.path_mask;
@@ -326,7 +469,7 @@ impl Peer {
             self.metrics
                 .lock()
                 .unwrap()
-                .receive(data.len(), Instant::now());
+                .receive(&data, Instant::now());
             self.event(TELE_EV_DATAGRAM, 0, data);
         }
     }

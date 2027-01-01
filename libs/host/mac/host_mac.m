@@ -1,5 +1,250 @@
 #import "host_mac_internal.h"
+#import "keymap_mac.h"
+#import <ApplicationServices/ApplicationServices.h>
+#include <math.h>
+#include <dlfcn.h>
 #import <mach/mach_time.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+
+static _Atomic int gSuppressedCount = 0;
+
+uint8_t tele_mac_cursor_is_visible(void) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return CGCursorIsVisible() ? 1 : 0;
+#pragma clang diagnostic pop
+}
+
+CGError tele_mac_cursor_show_all(void) {
+    CGError err = kCGErrorSuccess;
+    unsigned tries = 0;
+    do {
+        err = CGDisplayShowCursor(CGMainDisplayID());
+    } while (!err && !tele_mac_cursor_is_visible() && ++tries < 8);
+    return err;
+}
+
+CGPoint tele_mac_clamp_anchor(CGPoint p, const CGRect *bounds, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        if (CGRectContainsPoint(bounds[i], p)) {
+            CGFloat minX = CGRectGetMinX(bounds[i]) + 1, maxX = CGRectGetMaxX(bounds[i]) - 2;
+            CGFloat minY = CGRectGetMinY(bounds[i]) + 1, maxY = CGRectGetMaxY(bounds[i]) - 2;
+            if (maxX >= minX) p.x = fmax(minX, fmin(maxX, p.x));
+            if (maxY >= minY) p.y = fmax(minY, fmin(maxY, p.y));
+            return p;
+        }
+    }
+    return p;
+}
+
+static void restoreCursorEmergency(void) {
+    if (atomic_exchange(&gSuppressedCount, 0) > 0) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        (void)tele_mac_cursor_show_all();
+    }
+}
+
+static dispatch_source_t gSigTermSrc, gSigIntSrc;
+
+static dispatch_source_t installSignalSource(int sig) {
+    signal(sig, SIG_IGN);
+    dispatch_source_t src =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0, dispatch_get_main_queue());
+    if (src) {
+        dispatch_source_set_event_handler(src, ^{
+            restoreCursorEmergency();
+            signal(sig, SIG_DFL);
+            raise(sig);
+        });
+        dispatch_resume(src);
+    }
+    return src;
+}
+
+void tele_mac_cursor_guard_delta(int delta) {
+    if (delta > 0) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            atexit(restoreCursorEmergency);
+            gSigTermSrc = installSignalSource(SIGTERM);
+            gSigIntSrc = installSignalSource(SIGINT);
+        });
+        atomic_fetch_add(&gSuppressedCount, delta);
+    } else if (delta < 0) {
+        int cur = atomic_load(&gSuppressedCount);
+        while (cur > 0 && !atomic_compare_exchange_weak(&gSuppressedCount, &cur, cur + delta > 0 ? cur + delta : 0)) {
+        }
+    }
+}
+
+NSArray *tele_mac_windows(CGWindowID wid) {
+    CGWindowListOption options = wid ? kCGWindowListOptionIncludingWindow
+                                     : kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    return CFBridgingRelease(CGWindowListCopyWindowInfo(options, wid));
+}
+
+CGRect tele_mac_window_frame(NSDictionary *info) {
+    CGRect r = CGRectZero;
+    NSDictionary *bounds = info[(__bridge NSString *)kCGWindowBounds];
+    if (bounds) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &r);
+    return r;
+}
+
+static id axAttr(AXUIElementRef elem, CFStringRef name) {
+    CFTypeRef result = NULL;
+    AXUIElementCopyAttributeValue(elem, name, &result);
+    return CFBridgingRelease(result);
+}
+
+id tele_mac_match_window(NSDictionary *info) {
+    pid_t pid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+    CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+    if (!pid || !wid || !AXIsProcessTrusted()) return nil;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    NSArray *list = axAttr(app, kAXWindowsAttribute);
+    CFRelease(app);
+    AXError (*getID)(AXUIElementRef, CGWindowID *) = dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+    CGRect r = tele_mac_window_frame(info);
+    id match = nil;
+    for (id item in list) {
+        AXUIElementRef elem = (__bridge AXUIElementRef)item;
+        CGWindowID actual = 0;
+        if (getID && getID(elem, &actual) == kAXErrorSuccess && actual) {
+            if (actual == wid) return item;
+            continue;
+        }
+        id pos = axAttr(elem, kAXPositionAttribute), size = axAttr(elem, kAXSizeAttribute);
+        CGRect a;
+        if (pos && size && AXValueGetValue((__bridge AXValueRef)pos, kAXValueCGPointType, &a.origin) &&
+            AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &a.size) && CGRectEqualToRect(r, a)) {
+            if (match) return nil;
+            match = item;
+        }
+    }
+    return match;
+}
+
+int32_t tele_mac_ax_drag_window(CGWindowID wid, CGRect initial, CGPoint a, CGPoint b,
+                                TeleHostWindowInfo *out, uint8_t *title, size_t cap) {
+    NSDictionary *info = tele_mac_windows(wid).firstObject;
+    CGRect r = tele_mac_window_frame(info);
+    double dx = r.origin.x - initial.origin.x, dy = r.origin.y - initial.origin.y;
+    if (hypot(dx, dy) < 2 || fabs(dx - b.x + a.x) > 32 || fabs(dy - b.y + a.y) > 32 ||
+        !CGSizeEqualToSize(initial.size, r.size))
+        return 0;
+    id item = tele_mac_match_window(info);
+    if (!item) return 0;
+    AXUIElementRef elem = (__bridge AXUIElementRef)item;
+    NSString *name = axAttr(elem, kAXTitleAttribute) ?: info[(__bridge NSString *)kCGWindowName];
+    BOOL focused = [axAttr(elem, kAXFocusedAttribute) boolValue];
+    *out = (TeleHostWindowInfo){.window_id = wid, .x = r.origin.x, .y = r.origin.y,
+                                .width = r.size.width, .height = r.size.height, .flags = 2u | focused,
+                                .pid = [info[(__bridge NSString *)kCGWindowOwnerPID] unsignedIntValue]};
+    if (cap && name) {
+        NSUInteger n = 0;
+        [name getBytes:title maxLength:cap - 1 usedLength:&n encoding:NSUTF8StringEncoding options:0
+                 range:NSMakeRange(0, name.length) remainingRange:NULL];
+        title[n] = 0;
+    }
+    return 1;
+}
+
+int32_t tele_mac_ax_park_window(uint32_t wid, uint8_t park, CGPoint p) {
+    if (!AXIsProcessTrusted()) return TELE_HOST_ERR_PERM;
+    NSDictionary *info = tele_mac_windows(wid).firstObject;
+    id item = tele_mac_match_window(info);
+    if (!item) return TELE_HOST_ERR_ARG;
+    if (park) {
+        CGDirectDisplayID ids[64];
+        uint32_t n = 0;
+        if (CGGetActiveDisplayList(64, ids, &n)) return TELE_HOST_ERR_IO;
+        p = tele_mac_window_frame(info).origin;
+        for (unsigned i = 0; i < n; i++)
+            p.x = MAX(p.x, CGRectGetMaxX(CGDisplayBounds(ids[i])) + 1);
+    }
+    AXValueRef pos = AXValueCreate(kAXValueCGPointType, &p);
+    if (!pos) return TELE_HOST_ERR_IO;
+    AXError err = AXUIElementSetAttributeValue((__bridge AXUIElementRef)item, kAXPositionAttribute, pos);
+    CFRelease(pos);
+    return err ? TELE_HOST_ERR_IO : 0;
+}
+
+int32_t tele_mac_post_input_event(const TeleHostInputEvent *e, CGPoint *ioCursor, uint8_t buttons,
+                                  BOOL headless, int64_t marker) {
+    BOOL down = e->value & 1;
+    CGEventRef event = NULL;
+    CGPoint p = *ioCursor;
+    if (!headless && !CGPreflightPostEventAccess()) return TELE_HOST_ERR_PERM;
+    switch (e->kind) {
+    case TELE_IN_KEY: {
+        if (e->code >= 256 && e->code != 464) return TELE_HOST_ERR_ARG;
+        int32_t vk = tele_evdev_to_mac_vk(e->code);
+        if (!headless && vk >= 0) {
+            event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, down);
+            if (event) CGEventSetFlags(event, e->value & 0xffff0000u);
+        } else if (!headless && vk < 0) {
+            return 0;
+        }
+        break;
+    }
+    case TELE_IN_SCROLL:
+        if (!headless) {
+            event = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int)round(e->y / 256.),
+                                                  (int)round(e->x / 256.));
+            if (event) {
+                CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1);
+                CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1, e->y / 256.);
+                CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2, e->x / 256.);
+            }
+        }
+        break;
+    case TELE_IN_BUTTON:
+    case TELE_IN_POINTER_ABS:
+    case TELE_IN_POINTER_MOTION: {
+        CGEventType type = kCGEventMouseMoved;
+        unsigned button = buttons ? __builtin_ctz(buttons) : 0;
+        if (e->kind == TELE_IN_BUTTON) {
+            if (e->code > 7) return TELE_HOST_ERR_ARG;
+            button = e->code;
+            type = button == 0 ? kCGEventLeftMouseDown
+                 : button == 1 ? kCGEventRightMouseDown
+                               : kCGEventOtherMouseDown;
+            if (!down) type++;
+        } else {
+            p = e->kind == TELE_IN_POINTER_ABS ? CGPointMake(e->x, e->y) : CGPointMake(p.x + e->dx, p.y + e->dy);
+            if (buttons)
+                type = button == 0 ? kCGEventLeftMouseDragged
+                     : button == 1 ? kCGEventRightMouseDragged
+                                   : kCGEventOtherMouseDragged;
+        }
+        if (!headless) event = CGEventCreateMouseEvent(NULL, type, p, button);
+        break;
+    }
+    default:
+        return TELE_HOST_ERR_UNSUP;
+    }
+    if (!headless) {
+        if (!event) return TELE_HOST_ERR_IO;
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, marker);
+        CGEventPost(kCGHIDEventTap, event);
+        CFRelease(event);
+    }
+    *ioCursor = p;
+    return 0;
+}
+
+static void enableBackgroundCursor(void) {
+    typedef uint32_t (*MainConnFn)(void);
+    typedef CGError (*SetPropFn)(uint32_t, uint32_t, CFStringRef, CFTypeRef);
+    MainConnFn mainConn = (MainConnFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+    SetPropFn setProp = (SetPropFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    if (mainConn && setProp) {
+        uint32_t cid = mainConn();
+        if (cid) setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+    }
+}
 
 typedef struct {
     TeleMacHost host;
@@ -56,6 +301,11 @@ void tele_mac_host_release(TeleMacHost *h) {
 }
 
 uint32_t tele_host_init(uint8_t headless) {
+    if (!headless) {
+        CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+        if (!session) headless = 1;
+        else CFRelease(session);
+    }
     TeleMacHost *h = NULL;
     os_unfair_lock_lock(&registry);
     for (unsigned i = 0; i < 16; i++) {
@@ -70,11 +320,17 @@ uint32_t tele_host_init(uint8_t headless) {
     os_unfair_lock_unlock(&registry);
     if (!h) return 0;
     @autoreleasepool {
-        if (!headless)
+        if (!headless) {
             tele_mac_main(^{
-                [[NSApplication sharedApplication]
-                    setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                NSApplication *app = [NSApplication sharedApplication];
+                [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                static dispatch_once_t launched;
+                dispatch_once(&launched, ^{
+                    [app finishLaunching];
+                });
             });
+            enableBackgroundCursor();
+        }
         tele_mac_input_init(h);
         tele_mac_display_init(h);
         tele_mac_viewer_init(h);

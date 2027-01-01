@@ -67,6 +67,7 @@ pub struct DisplayRect {
     pub scale_milli: u32 = 1000,
     pub refresh_mhz: u32 = 60000,
     pub is_virtual: bool = false,
+    pub coords_logical: bool = false,
 }
 
 priv fn scale(s: u32) -> i64 {
@@ -78,8 +79,11 @@ priv fn narrow(v: i64) -> i32 {
 }
 
 pub fn DisplayRect.effective_scale_milli(d: DisplayRect) -> u32 { scale(d.scale_milli).to_u32() }
-pub fn DisplayRect.logical_x(d: DisplayRect) -> i32 { scale_to_logical(d.x, d.scale_milli) }
-pub fn DisplayRect.logical_y(d: DisplayRect) -> i32 { scale_to_logical(d.y, d.scale_milli) }
+pub fn DisplayRect.coord_scale_milli(d: DisplayRect) -> u32 {
+    if d.coords_logical { 1000 } else { d.effective_scale_milli() }
+}
+pub fn DisplayRect.logical_x(d: DisplayRect) -> i32 { scale_to_logical(d.x, d.coord_scale_milli()) }
+pub fn DisplayRect.logical_y(d: DisplayRect) -> i32 { scale_to_logical(d.y, d.coord_scale_milli()) }
 
 priv fn extent(size: u32, dpi: u32) -> i32 {
     if size == 0 { return 0 }
@@ -87,8 +91,8 @@ priv fn extent(size: u32, dpi: u32) -> i32 {
     std.num.max<i32>(1, narrow((size.to_i64() * 1000 + s / 2) / s))
 }
 
-pub fn DisplayRect.logical_width(d: DisplayRect) -> i32 { extent(d.width, d.scale_milli) }
-pub fn DisplayRect.logical_height(d: DisplayRect) -> i32 { extent(d.height, d.scale_milli) }
+pub fn DisplayRect.logical_width(d: DisplayRect) -> i32 { extent(d.width, d.coord_scale_milli()) }
+pub fn DisplayRect.logical_height(d: DisplayRect) -> i32 { extent(d.height, d.coord_scale_milli()) }
 
 pub fn DisplayRect.contains_native(d: DisplayRect, px: i32, py: i32) -> bool {
     px >= d.x && py >= d.y &&
@@ -295,11 +299,35 @@ pub fn set_manual_position(mut c: LayoutCanvas, peer_key: str, pos_x: i32, pos_y
     false
 }
 
+pub fn edge_bounds(n: PeerNode, edge: Edge) -> LogicalBounds {
+    let all = canvas_bounds(n)
+    if all.is_empty() { return all }
+    let out = LogicalBounds { min_x: 0, min_y: 0, max_x: 0, max_y: 0 }
+    for d in n.displays {
+        let r = display_bounds(d, n.pos_x, n.pos_y)
+        if r.is_empty() { continue }
+        let touches = match edge {
+            .Left => r.min_x == all.min_x,
+            .Right => r.max_x == all.max_x,
+            .Top => r.min_y == all.min_y,
+            .Bottom => r.max_y == all.max_y,
+        }
+        if !touches { continue }
+        if out.is_empty() { out = r } else {
+            out.min_x = std.num.min(out.min_x, r.min_x)
+            out.min_y = std.num.min(out.min_y, r.min_y)
+            out.max_x = std.num.max(out.max_x, r.max_x)
+            out.max_y = std.num.max(out.max_y, r.max_y)
+        }
+    }
+    if out.is_empty() { all } else { out }
+}
+
 pub fn snap_peer_to_edge(mut c: LayoutCanvas, peer_key: str, anchor_key: str, edge: Edge, offset_px: i32) -> bool {
     if peer_key == anchor_key { return false }
     let .Some(peer) = lookup(c, peer_key) else { return false }
     let .Some(anchor) = lookup(c, anchor_key) else { return false }
-    let a = canvas_bounds(anchor)
+    let a = edge_bounds(anchor, edge)
     let b = local_logical_bounds(peer)
     if a.is_empty() || b.is_empty() { return false }
     let x = match edge {

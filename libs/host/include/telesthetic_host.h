@@ -41,6 +41,13 @@ extern "C" {
 #define TELE_CAP_NATIVE_TRAY     (1u << 11)
 #define TELE_CAP_TRACKPAD_GEST   (1u << 12)
 
+/* Input capture edge & mode flags for tele_host_input_set_capture */
+#define TELE_CAPTURE_EDGE_LEFT   (1 << 0)
+#define TELE_CAPTURE_EDGE_RIGHT  (1 << 1)
+#define TELE_CAPTURE_EDGE_TOP    (1 << 2)
+#define TELE_CAPTURE_EDGE_BOTTOM (1 << 3)
+#define TELE_CAPTURE_SUPPRESS    (1 << 4)
+
 /* Input event kinds */
 #define TELE_IN_NONE            0u
 #define TELE_IN_POINTER_MOTION  1u

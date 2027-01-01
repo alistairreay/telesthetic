@@ -100,7 +100,7 @@ priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> O
     let end = if side { a.max_y } else { a.max_x }
     // Keep sub-logical pixels until conversion to destination pixels. Floor
     // only for the half-open overlap test, so 39.5 stays below a seam at 40.
-    let dpi = scale(src.scale_milli)
+    let dpi = scale(src.coord_scale_milli())
     let whole = offset * 1000 / dpi
     let along = std.num.min(end - 1, narrow(start.to_i64() + whole))
     let fraction = (offset * 1000 % dpi).to_u64()
@@ -112,7 +112,7 @@ priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> O
             let lo = if side { b.min_y } else { b.min_x }
             let hi = if side { b.max_y } else { b.max_x }
             if along < lo || along >= hi { continue }
-            let dst_dpi = scale(dst.scale_milli)
+            let dst_dpi = scale(dst.coord_scale_milli())
             let extra = fraction * dst_dpi.to_u64() / dpi.to_u64()
             let tangent = rounded((along - lo).to_i64() * dst_dpi + extra.to_i64(), 1000)
             let right = last_pixel(dst.x, dst.width)
@@ -136,8 +136,8 @@ priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> O
                 exit_edge: hit.edge, entry_edge: hit.edge.opposite(),
                 to_display_id: dst.id, target_x: x, target_y: y,
                 pos_norm_u16: norm.to_u16(),
-                carry_dx: scale_motion_delta(hit.dx, src.scale_milli, dst.scale_milli),
-                carry_dy: scale_motion_delta(hit.dy, src.scale_milli, dst.scale_milli),
+                carry_dx: scale_motion_delta(hit.dx, src.coord_scale_milli(), dst.coord_scale_milli()),
+                carry_dy: scale_motion_delta(hit.dy, src.coord_scale_milli(), dst.coord_scale_milli()),
                 src_scale_milli: src.effective_scale_milli(), dst_scale_milli: dst.effective_scale_milli(),
             })
         }

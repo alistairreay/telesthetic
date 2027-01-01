@@ -96,7 +96,10 @@ static void probe_iio(TeleLinuxHost *h) {
         found = readable_sensor(fd);
         close(fd);
     }
-    if (found) h->caps |= TELE_CAP_IMU_SENSOR;
+    if (found) {
+        h->has_iio = 1;
+        h->caps |= TELE_CAP_IMU_SENSOR;
+    }
     closedir(dir);
 }
 
@@ -107,6 +110,9 @@ static void probe_desktop(TeleLinuxHost *h) {
     LOAD(h->alsa, snd_pcm_close, h->pcm_close);
     LOAD(h->alsa, snd_pcm_readi, h->pcm_readi);
     LOAD(h->alsa, snd_pcm_writei, h->pcm_writei);
+    LOAD(h->alsa, snd_pcm_set_params, h->pcm_params);
+    LOAD(h->alsa, snd_pcm_prepare, h->pcm_prepare);
+    LOAD(h->alsa, snd_pcm_recover, h->pcm_recover);
     LOAD(h->pulse, pa_simple_read, h->pulse_read);
     LOAD(h->pulse, pa_simple_write, h->pulse_write);
     LOAD(h->pulse, pa_simple_free, h->pulse_free);

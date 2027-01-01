@@ -113,7 +113,7 @@ int32_t tele_host_sensor_read(uint32_t host, TeleHostSensorSample *s) {
     TeleLinuxHost *h = tele_linux_host_lock(host);
     if (!h) return TELE_HOST_ERR_ARG;
     *s = (TeleHostSensorSample){.lid_angle_deg = -1, .timestamp_us = tele_linux_now_us()};
-    scan_iio(h->iio_root, s);
+    if (h->has_iio) scan_iio(h->iio_root, s);
     if (!(s->valid_mask & 1) && !h->headless && h->accel_evdev_fd >= 0)
         evdev_sample(h->accel_evdev_fd, s);
     tele_linux_host_unlock(h);
@@ -126,17 +126,9 @@ typedef struct {
     uint8_t channels;
 } SampleSpec;
 
-typedef struct {
-    int (*params)(struct _snd_pcm *, int, int, unsigned, unsigned, int, unsigned);
-    int (*prepare)(struct _snd_pcm *);
-    int (*recover)(struct _snd_pcm *, int, int);
-} PcmOps;
-
-static int pcm_ops(TeleLinuxHost *h, PcmOps *ops) {
+static int pcm_ready(TeleLinuxHost *h) {
     return h->pcm_open && h->pcm_close && h->pcm_readi && h->pcm_writei &&
-        LOAD(h->alsa, snd_pcm_set_params, ops->params) &&
-        LOAD(h->alsa, snd_pcm_prepare, ops->prepare) &&
-        LOAD(h->alsa, snd_pcm_recover, ops->recover);
+        h->pcm_params && h->pcm_prepare && h->pcm_recover;
 }
 
 typedef struct pa_simple *(*PulseNew)(const char *, const char *, int, const char *,
@@ -154,13 +146,13 @@ void tele_linux_audio_sensor_init(TeleLinuxHost *h) {
     h->accel_evdev_fd = -1;
     if (h->headless) return;
     TeleHostSensorSample s = {.lid_angle_deg = -1};
-    scan_iio(h->iio_root, &s);
+    if (h->has_iio) scan_iio(h->iio_root, &s);
     if (!(s.valid_mask & 1)) h->accel_evdev_fd = probe_accel();
+    if (s.valid_mask) h->has_iio = 1;
     if (s.valid_mask || h->accel_evdev_fd >= 0) h->caps |= TELE_CAP_IMU_SENSOR;
     /* probe_desktop owns the dlopen handles. Open devices only on first use. */
     PulseNew create;
-    PcmOps ops;
-    if (pcm_ops(h, &ops) || pulse_ops(h, &create)) h->caps |= TELE_CAP_ULTRASONIC_IO;
+    if (pcm_ready(h) || pulse_ops(h, &create)) h->caps |= TELE_CAP_ULTRASONIC_IO;
 }
 
 void tele_linux_audio_sensor_shutdown(TeleLinuxHost *h) {
@@ -172,17 +164,16 @@ void tele_linux_audio_sensor_shutdown(TeleLinuxHost *h) {
 }
 
 static int transfer(TeleLinuxHost *h, const float *tx, float *rx, size_t frames) {
-    enum { FLOAT_LE = 14, RW_INTERLEAVED = 3, PA_FLOAT32LE = 5 };
+    enum { FLOAT_LE = 14, RW_INTERLEAVED = 3, PA_FLOAT32LE = 5, SND_NONBLOCK = 1 };
     unsigned channels = rx ? 2 : 1;
     struct _snd_pcm **pcm = rx ? &h->pcm_in : &h->pcm_out;
     struct pa_simple **pa = rx ? &h->pulse_in : &h->pulse_out;
-    PcmOps ops;
-    if (!*pa && pcm_ops(h, &ops)) {
+    if (!*pa && pcm_ready(h)) {
         if (!*pcm) {
             struct _snd_pcm *p = NULL;
-            if (!h->pcm_open(&p, "default", rx != NULL, 0)) {
-                if (ops.params(p, FLOAT_LE, RW_INTERLEAVED, channels, 48000, 1, 40000) < 0 ||
-                    ops.prepare(p) < 0) h->pcm_close(p);
+            if (!h->pcm_open(&p, "default", rx != NULL, rx ? SND_NONBLOCK : 0)) {
+                if (h->pcm_params(p, FLOAT_LE, RW_INTERLEAVED, channels, 48000, 1, 40000) < 0 ||
+                    h->pcm_prepare(p) < 0) h->pcm_close(p);
                 else *pcm = p;
             }
         }
@@ -193,13 +184,14 @@ static int transfer(TeleLinuxHost *h, const float *tx, float *rx, size_t frames)
                 long n = rx ? h->pcm_readi(*pcm, rx+2*done, frames-done)
                             : h->pcm_writei(*pcm, tx+done, frames-done);
                 if (n > 0 && (size_t)n <= frames-done) done += (size_t)n;
-                else if (n >= 0 || ++retries > 3 || ops.recover(*pcm, (int)n, 1) < 0) {
+                else if (rx && (n == -EAGAIN || n == 0)) break;
+                else if (n >= 0 || ++retries > 3 || h->pcm_recover(*pcm, (int)n, 1) < 0) {
                     h->pcm_close(*pcm);
                     *pcm = NULL;
                     return TELE_HOST_ERR_IO;
                 }
             }
-            return TELE_HOST_OK;
+            return rx ? (int)done : TELE_HOST_OK;
         }
     }
     PulseNew create;
@@ -210,7 +202,7 @@ static int transfer(TeleLinuxHost *h, const float *tx, float *rx, size_t frames)
     if (!*pa) return TELE_HOST_ERR_UNSUP;
     size_t bytes = frames * channels * sizeof(float);
     int rc = rx ? h->pulse_read(*pa, rx, bytes, NULL) : h->pulse_write(*pa, tx, bytes, NULL);
-    if (rc >= 0) return TELE_HOST_OK;
+    if (rc >= 0) return rx ? (int)frames : TELE_HOST_OK;
     h->pulse_free(*pa);
     *pa = NULL;
     return TELE_HOST_ERR_IO;
@@ -222,12 +214,13 @@ static int audio(uint32_t host, const float *tx, float *rx, size_t n, unsigned c
     TeleLinuxHost *h = tele_linux_host_lock(host);
     if (!h) return TELE_HOST_ERR_ARG;
     uint64_t now = tele_linux_now_us();
-    int rc = TELE_HOST_OK;
+    int rc = rx ? (int)n : TELE_HOST_OK;
     if (n && !h->headless) rc = transfer(h, tx, rx, n);
     else if (rx && n) memset(rx, 0, n * 2 * sizeof(float));
-    if (!rc && stamp) *stamp = (TeleHostAudioStamp){now, 48000, channels, (uint32_t)n, 0};
+    if (rc >= 0 && stamp)
+        *stamp = (TeleHostAudioStamp){now, 48000, channels, (uint32_t)(rx ? rc : (int)n), 0};
     tele_linux_host_unlock(h);
-    return rc ? rc : (channels == 2 ? (int)n : 0);
+    return rc;
 }
 
 int32_t tele_host_audio_ultrasonic_tx(uint32_t host, const float *mono, size_t n,

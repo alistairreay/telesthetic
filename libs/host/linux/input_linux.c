@@ -5,6 +5,12 @@
 #include <sys/stat.h>
 
 #define DEVICE_NAME "Telesthetic virtual input"
+#ifndef REL_WHEEL_HI_RES
+#define REL_WHEEL_HI_RES 0x0b
+#endif
+#ifndef REL_HWHEEL_HI_RES
+#define REL_HWHEEL_HI_RES 0x0c
+#endif
 
 static int32_t clamp(int64_t n) {
     return n < INT32_MIN ? INT32_MIN : n > INT32_MAX ? INT32_MAX : (int32_t)n;
@@ -36,6 +42,17 @@ static void enqueue(TeleLinuxHost *h, TeleHostInputEvent e) {
     ++h->count;
 }
 
+static uint32_t modifier_bit(uint16_t code) {
+    switch (code) {
+    case KEY_CAPSLOCK: return 1u << 16;
+    case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: return 1u << 17;
+    case KEY_LEFTCTRL: case KEY_RIGHTCTRL: return 1u << 18;
+    case KEY_LEFTALT: case KEY_RIGHTALT: return 1u << 19;
+    case KEY_LEFTMETA: case KEY_RIGHTMETA: return 1u << 20;
+    default: return 0;
+    }
+}
+
 static void translate(TeleLinuxHost *h, const struct input_event *v) {
     TeleHostInputEvent e = {0};
     int n = v->value;
@@ -43,11 +60,17 @@ static void translate(TeleLinuxHost *h, const struct input_event *v) {
         if (v->code >= BTN_MOUSE && v->code < BTN_JOYSTICK) {
             e.kind = TELE_IN_BUTTON;
             e.code = v->code - BTN_MOUSE;
+            e.value = n != 0;
         } else {
             e.kind = TELE_IN_KEY;
             e.code = v->code;
+            uint32_t mod = modifier_bit(v->code);
+            if (mod) {
+                if (n) h->captured_modifiers |= mod;
+                else h->captured_modifiers &= ~mod;
+            }
+            e.value = h->captured_modifiers | (uint32_t)(n != 0);
         }
-        e.value = n != 0;
     } else if (v->type == EV_REL) {
         e.kind = TELE_IN_POINTER_MOTION;
         switch (v->code) {
@@ -69,6 +92,11 @@ static size_t device_count(TeleLinuxHost *h) {
     size_t count = 0;
     for (size_t i = 0; i < COUNT(h->evdev); ++i) count += h->evdev[i] >= 0;
     return count;
+}
+
+static void set_evdev_grab(TeleLinuxHost *h, int grab) {
+    for (size_t i = 0; i < COUNT(h->evdev); ++i)
+        if (h->evdev[i] >= 0) ioctl(h->evdev[i], EVIOCGRAB, (void *)(intptr_t)(grab ? 1 : 0));
 }
 
 static void scan_devices(TeleLinuxHost *h) {
@@ -93,7 +121,10 @@ static void scan_devices(TeleLinuxHost *h) {
             }
         }
         if (slot == COUNT(h->evdev)) close(fd);
-        else h->evdev[slot] = fd;
+        else {
+            if (h->input_suppressed) ioctl(fd, EVIOCGRAB, (void *)(intptr_t)1);
+            h->evdev[slot] = fd;
+        }
     }
     closedir(dir);
 }
@@ -117,19 +148,27 @@ static void pump_devices(TeleLinuxHost *h) {
     if (changed) scan_devices(h);
 }
 
+static int valid_uinput_key(uint32_t code) {
+    return (code >= 1 && code <= 248) ||
+           (code >= 0x160 && code <= 0x240 && (code < 0x220 || code > 0x223));
+}
+
 static void setup_uinput(TeleLinuxHost *h) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct uinput_setup setup = {.name=DEVICE_NAME, .id={BUS_VIRTUAL, 1, 1, 1}};
-    int rel[] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL};
+    int rel[] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES};
+    int btns[] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA};
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) || ioctl(fd, UI_SET_EVBIT, EV_REL) ||
         ioctl(fd, UI_SET_EVBIT, EV_ABS)) goto fail;
-    for (int i = 1; i <= KEY_MAX; ++i)
-        if (ioctl(fd, UI_SET_KEYBIT, i)) goto fail;
+    for (uint32_t i = 1; i <= 0x240; ++i)
+        if (valid_uinput_key(i) && ioctl(fd, UI_SET_KEYBIT, (int)i)) goto fail;
+    for (size_t i = 0; i < COUNT(btns); ++i)
+        if (ioctl(fd, UI_SET_KEYBIT, btns[i])) goto fail;
     for (size_t i = 0; i < COUNT(rel); ++i)
         if (ioctl(fd, UI_SET_RELBIT, rel[i])) goto fail;
     for (int axis = ABS_X; axis <= ABS_Y; ++axis) {
-        struct uinput_abs_setup abs = {.code=axis, .absinfo={.maximum=65535}};
+        struct uinput_abs_setup abs = {.code=axis, .absinfo={.minimum=0, .maximum=65535, .resolution=100}};
         if (ioctl(fd, UI_SET_ABSBIT, axis) || ioctl(fd, UI_ABS_SETUP, &abs)) goto fail;
     }
     if (ioctl(fd, UI_DEV_SETUP, &setup) || ioctl(fd, UI_DEV_CREATE)) goto fail;
@@ -192,7 +231,13 @@ static void pump_x(TeleLinuxHost *h) {
         } else if ((r->evtype == 13 || r->evtype == 14) && r->detail >= 8) {
             e.kind = TELE_IN_KEY;
             e.code = r->detail - 8;
-            e.value = r->evtype == 13;
+            int down = r->evtype == 13;
+            uint32_t mod = modifier_bit((uint16_t)e.code);
+            if (mod) {
+                if (down) h->captured_modifiers |= mod;
+                else h->captured_modifiers &= ~mod;
+            }
+            e.value = h->captured_modifiers | (uint32_t)down;
         } else if (r->evtype == 15 || r->evtype == 16) {
             int b = r->detail;
             if (b >= 4 && b <= 7) {
@@ -246,6 +291,8 @@ static void open_x(TeleLinuxHost *h) {
 
 void tele_linux_input_init(TeleLinuxHost *h) {
     h->cursor_visible = 1;
+    h->last_abs_x = 0;
+    h->last_abs_y = 0;
     h->uinput_fd = h->inotify_fd = -1;
     for (size_t i = 0; i < COUNT(h->evdev); ++i) h->evdev[i] = -1;
     if (h->headless) return;
@@ -269,8 +316,11 @@ int32_t tele_host_input_set_capture(uint32_t host, uint8_t active, int32_t mask)
     TeleLinuxHost *h = tele_linux_host_lock(host);
     if (!h) return TELE_HOST_ERR_ARG;
     int rc = 0;
-    h->barrier_edge_mask = mask;
+    uint8_t want_suppress = active && (mask & TELE_CAPTURE_SUPPRESS) ? 1 : 0;
+    h->barrier_edge_mask = mask & 0xF;
     if (!active) {
+        if (!h->headless && h->input_suppressed) set_evdev_grab(h, 0);
+        h->input_suppressed = 0;
         if (h->xi_active) xi_select(h, 0);
         for (size_t i = 0; i < COUNT(h->evdev); ++i) {
             if (h->evdev[i] >= 0) close(h->evdev[i]);
@@ -278,9 +328,14 @@ int32_t tele_host_input_set_capture(uint32_t host, uint8_t active, int32_t mask)
         }
         h->head = h->tail = h->count = 0;
         h->captured_buttons = 0;
+        h->captured_modifiers = 0;
     } else if (!h->headless && !h->capture_active) {
         scan_devices(h);
         if (!device_count(h) && !xi_select(h, 1) && h->inotify_fd < 0) rc = TELE_HOST_ERR_PERM;
+    }
+    if (active && !rc && want_suppress != h->input_suppressed) {
+        if (!h->headless) set_evdev_grab(h, want_suppress);
+        h->input_suppressed = want_suppress;
     }
     h->capture_active = active && !rc;
     tele_linux_host_unlock(h);
@@ -311,33 +366,91 @@ static int emit(int fd, unsigned type, unsigned code, int value) {
     return write(fd, &event, sizeof(event)) == (ssize_t)sizeof(event);
 }
 
-static int send_device(int fd, const TeleHostInputEvent *e) {
+static int scale_abs(int32_t pos, int32_t origin, uint32_t span) {
+    if (span <= 1) return pos < 0 ? 0 : pos > 65535 ? 65535 : pos;
+    int64_t rel = (int64_t)pos - origin, max = (int64_t)span - 1;
+    if (rel < 0) rel = 0;
+    if (rel > max) rel = max;
+    return (int)((rel * 65535 + max / 2) / max);
+}
+
+static int emit_scroll_axis(int fd, int64_t scaled_num, int64_t *acc, int32_t *detent,
+                            unsigned hires_code, unsigned legacy_code) {
+    *acc += scaled_num;
+    int32_t hires = clamp(*acc / 128);
+    *acc %= 128;
+    if (!hires) return 1;
+    if (!emit(fd, EV_REL, hires_code, hires)) return 0;
+    int64_t total = (int64_t)*detent + hires;
+    int32_t clicks = clamp(total / 120);
+    *detent = (int32_t)(total % 120);
+    if (clicks && !emit(fd, EV_REL, legacy_code, clicks)) return 0;
+    return 1;
+}
+
+static int emit_key_chord(int fd, unsigned mod, unsigned key) {
+    if (mod && (!emit(fd, EV_KEY, mod, 1) || !emit(fd, EV_SYN, SYN_REPORT, 0))) return 0;
+    if (!emit(fd, EV_KEY, key, 1) || !emit(fd, EV_SYN, SYN_REPORT, 0) ||
+        !emit(fd, EV_KEY, key, 0)) return 0;
+    if (mod && (!emit(fd, EV_SYN, SYN_REPORT, 0) || !emit(fd, EV_KEY, mod, 0))) return 0;
+    return 1;
+}
+
+/* Map 3-finger swipes (code=31 NSEventTypeSwipe) to labwc key chords; other gestures are clean no-ops (2). */
+static int send_gesture_device(int fd, const TeleHostInputEvent *e) {
+    if (e->code != 31u) return 2;
+    if (e->value != 0u && e->value != 2u && e->value != 8u) return 2;
+    int64_t adx = e->dx < 0 ? -(int64_t)e->dx : (int64_t)e->dx;
+    int64_t ady = e->dy < 0 ? -(int64_t)e->dy : (int64_t)e->dy;
+    if (!adx && !ady) return 2;
+    if (ady >= adx)
+        return e->dy > 0 ? emit_key_chord(fd, KEY_LEFTMETA, KEY_TAB)
+                         : emit_key_chord(fd, 0, KEY_ESC);
+    return e->dx < 0 ? emit_key_chord(fd, KEY_LEFTMETA, KEY_RIGHTBRACE)
+                     : emit_key_chord(fd, KEY_LEFTMETA, KEY_LEFTBRACE);
+}
+
+static int send_device(TeleLinuxHost *h, const TeleHostInputEvent *e) {
+    int fd = h->uinput_fd;
     switch (e->kind) {
-    case TELE_IN_KEY: return e->code <= KEY_MAX && emit(fd, EV_KEY, e->code, !!e->value);
-    case TELE_IN_BUTTON: return e->code < 16 && emit(fd, EV_KEY, BTN_MOUSE+e->code, !!e->value);
+    case TELE_IN_KEY: return valid_uinput_key(e->code) && emit(fd, EV_KEY, e->code, (int)(e->value & 1u));
+    case TELE_IN_BUTTON: return e->code < 5 && emit(fd, EV_KEY, BTN_MOUSE+e->code, (int)(e->value & 1u));
     case TELE_IN_POINTER_MOTION:
         return emit(fd, EV_REL, REL_X, e->dx) && emit(fd, EV_REL, REL_Y, e->dy);
-    case TELE_IN_POINTER_ABS:
-        return emit(fd, EV_ABS, ABS_X, e->x) && emit(fd, EV_ABS, ABS_Y, e->y);
+    case TELE_IN_POINTER_ABS: {
+        int ax = scale_abs(e->x, h->display_x, h->display_w);
+        int ay = scale_abs(e->y, h->display_y, h->display_h);
+        h->last_abs_x = ax;
+        h->last_abs_y = ay;
+        return emit(fd, EV_ABS, ABS_X, ax) && emit(fd, EV_ABS, ABS_Y, ay);
+    }
     case TELE_IN_SCROLL:
-        return emit(fd, EV_REL, REL_HWHEEL, e->x/256) && emit(fd, EV_REL, REL_WHEEL, e->y/256);
+        // macOS fixed 1/256 px -> Linux v120 (120 / (256*20) = 3/128); negate horizontal axis.
+        return emit_scroll_axis(fd, -(int64_t)e->x * 3, &h->scroll_h_acc, &h->scroll_h_detent,
+                                REL_HWHEEL_HI_RES, REL_HWHEEL) &&
+               emit_scroll_axis(fd, (int64_t)e->y * 3, &h->scroll_v_acc, &h->scroll_v_detent,
+                                REL_WHEEL_HI_RES, REL_WHEEL);
+    case TELE_IN_GESTURE:
+        return send_gesture_device(fd, e);
     default: return 0;
     }
 }
 
 static int send_x(TeleX11 *x, const TeleHostInputEvent *e) {
     switch (e->kind) {
-    case TELE_IN_KEY: return e->code < 248 && x->key(x->d, e->code+8, !!e->value, 0);
+    case TELE_IN_KEY: return e->code < 248 && x->key(x->d, e->code+8, (int)(e->value & 1u), 0);
     case TELE_IN_BUTTON:
-        return x->button(x->d, e->code >= 3 ? e->code+5 : swap_button(e->code+1), !!e->value, 0);
+        return x->button(x->d, e->code >= 3 ? e->code+5 : swap_button(e->code+1), (int)(e->value & 1u), 0);
     case TELE_IN_POINTER_MOTION: return x->relative(x->d, e->dx, e->dy, 0);
     case TELE_IN_POINTER_ABS: return x->motion(x->d, -1, e->x, e->y, 0);
     case TELE_IN_SCROLL:
         for (int axis = 0; axis < 2; ++axis) {
             int n = axis ? e->y : e->x;
-            int b = axis ? (n > 0 ? 4 : 5) : (n > 0 ? 7 : 6);
+            int b = axis ? (n > 0 ? 4 : 5) : (n > 0 ? 6 : 7);
             if (n && (!x->button(x->d, b, 1, 0) || !x->button(x->d, b, 0, 0))) return 0;
         }
+        return 1;
+    case TELE_IN_GESTURE:
         return 1;
     default: return 0;
     }
@@ -349,8 +462,8 @@ static int inject(TeleLinuxHost *h, const TeleHostInputEvent *e) {
         !e->kind || e->kind > TELE_IN_RECLAIM) return TELE_HOST_ERR_ARG;
     if (h->headless) enqueue(h, *e);
     else if (h->uinput_ready) {
-        int ok = send_device(h->uinput_fd, e);
-        if (!emit(h->uinput_fd, EV_SYN, SYN_REPORT, 0) || !ok) return TELE_HOST_ERR_IO;
+        int ok = send_device(h, e);
+        if (!ok || (ok == 1 && !emit(h->uinput_fd, EV_SYN, SYN_REPORT, 0))) return TELE_HOST_ERR_IO;
     } else if (h->caps & TELE_CAP_INPUT_EMULATE) {
         if (!send_x(&h->x11, e)) return TELE_HOST_ERR_IO;
         h->x11.flush(h->x11.d);
@@ -358,11 +471,11 @@ static int inject(TeleLinuxHost *h, const TeleHostInputEvent *e) {
     if (e->kind == TELE_IN_KEY) {
         uint64_t *word = &h->pressed_keys[e->code/64];
         uint64_t bit = UINT64_C(1) << (e->code%64);
-        if (e->value) *word |= bit;
+        if (e->value & 1u) *word |= bit;
         else *word &= ~bit;
     } else if (e->kind == TELE_IN_BUTTON) {
         uint32_t bit = 1u << e->code;
-        if (e->value) h->pressed_buttons |= bit;
+        if (e->value & 1u) h->pressed_buttons |= bit;
         else h->pressed_buttons &= ~bit;
     }
     return 0;
@@ -379,6 +492,8 @@ int32_t tele_host_input_inject(uint32_t host, const TeleHostInputEvent *e) {
 
 static int release_all(TeleLinuxHost *h) {
     int rc = 0;
+    h->scroll_v_acc = h->scroll_h_acc = 0;
+    h->scroll_v_detent = h->scroll_h_detent = 0;
     for (unsigned i = 0; i < 1024; ++i)
         if ((h->pressed_keys[i/64] >> (i%64)) & 1)
             if (inject(h, &(TeleHostInputEvent){.kind=TELE_IN_KEY, .code=i})) rc = TELE_HOST_ERR_IO;
@@ -411,9 +526,22 @@ int32_t tele_host_cursor_warp(uint32_t host, int32_t x, int32_t y, uint8_t visib
         char cmd[96];
         snprintf(cmd, sizeof(cmd), "dispatch movecursor %d %d", x, y);
         rc = dispatch(cmd);
-    } else if (d->d && d->warp) {
+    } else if (h->session == TELE_SESSION_X11 && d->d && d->warp) {
         d->warp(d->d, 0, d->root, 0, 0, 0, 0, x, y);
         d->flush(d->d);
+    } else if (h->uinput_ready) {
+        int ax = scale_abs(x, h->display_x, h->display_w);
+        int ay = scale_abs(y, h->display_y, h->display_h);
+        if (ax == h->last_abs_x && ay == h->last_abs_y) {
+            int nx = ax > 0 ? ax - 1 : ax + 1;
+            emit(h->uinput_fd, EV_ABS, ABS_X, nx);
+            emit(h->uinput_fd, EV_SYN, SYN_REPORT, 0);
+        }
+        h->last_abs_x = ax;
+        h->last_abs_y = ay;
+        if (!emit(h->uinput_fd, EV_ABS, ABS_X, ax) ||
+            !emit(h->uinput_fd, EV_ABS, ABS_Y, ay) ||
+            !emit(h->uinput_fd, EV_SYN, SYN_REPORT, 0)) rc = TELE_HOST_ERR_IO;
     } else if (!h->headless) rc = TELE_HOST_ERR_UNSUP;
     h->cursor_x = x;
     h->cursor_y = y;
@@ -537,6 +665,8 @@ int32_t tele_host_park_window(uint32_t host, uint32_t id, uint8_t parked, int32_
 }
 
 void tele_linux_input_shutdown(TeleLinuxHost *h) {
+    if (!h->headless && h->input_suppressed) set_evdev_grab(h, 0);
+    h->input_suppressed = 0;
     release_all(h);
     for (size_t i = 0; i < COUNT(h->parked); ++i) {
         TeleHostWindowInfo w = h->parked[i];

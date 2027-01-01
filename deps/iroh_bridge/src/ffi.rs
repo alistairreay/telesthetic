@@ -238,8 +238,8 @@ pub unsafe extern "C" fn tele_iroh_connect_peer(
     call(handle, |b| {
         let id = unsafe { peer(peer_id, peer_id_len) }?;
         let remote = iroh::EndpointId::from_bytes(&id).map_err(|_| TELE_IROH_ERR_ARG)?;
-        b.handle
-            .block_on(b.state.connect(iroh::EndpointAddr::new(remote)))
+        b.state
+            .start_connect(&b.handle, iroh::EndpointAddr::new(remote))
     })
 }
 /// # Safety

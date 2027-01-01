@@ -19,6 +19,7 @@ priv fn help_text() -> str {
         "  layout show",
         "  layout snap PEER left|right|top|bottom [OFFSET]",
         "  auto-position PEER on|off",
+        "  locate [PEER]",
         "  menubar on|off",
         "  away on|off|list",
         "  display open PEER [--virtual WxH] [--fullscreen]",
@@ -72,7 +73,7 @@ priv fn valid_shape(words: Vec<str>) -> bool {
     match words[0] {
         "daemon" | "setup" | "doctor" | "status" | "ticket" => n == 1,
         "pair-wait" | "pair-cancel" => n == 1,
-        "role" | "accept" => n == 1 || n == 2,
+        "role" | "accept" | "locate" => n == 1 || n == 2,
         "focus" => n >= 2,
         "pair" | "revoke" | "away" | "menubar" => n == 2,
         "auto-position" => n == 3,
