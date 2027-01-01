@@ -1,0 +1,19 @@
+Package {
+    name: "tele_net"
+    caps: [.Clock, .Random, .Scheduler, .Fs]
+    ffi: Ffi {
+        symbols: ["tele_iroh_*"]
+        macos: Link {
+            include_dirs: ["vendor/iroh/include"]
+            ld_flags: ["-Lvendor/iroh/lib"]
+            libs: ["telesthetic_iroh", "objc", "pthread", "dl", "m"]
+            frameworks: ["CoreBluetooth", "Foundation", "Security", "SystemConfiguration", "CoreFoundation"]
+        }
+        linux: Link {
+            include_dirs: ["vendor/iroh/include"]
+            ld_flags: ["-Lvendor/iroh/lib"]
+            libs: ["telesthetic_iroh", "dbus-1", "pthread", "dl", "m"]
+        }
+    }
+    deps: [Dep { name: "tele_proto" }]
+}

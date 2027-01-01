@@ -1,0 +1,10 @@
+Package {
+    name: "telesthetic"
+    entry: "telesthetic.main"
+    caps: [.Clock, .Random, .Scheduler, .Fs, .Env, .Stdio, .Net, .Process]
+    deps: [
+        Dep { name: "tele_host", caps: [.Clock, .Fs, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "tele_net", caps: [.Clock, .Random, .Scheduler, .Fs], allow_ffi: true }
+        Dep { name: "tele_core", caps: [.Clock, .Random, .Scheduler, .Fs, .Env, .Stdio], allow_ffi: true }
+    ]
+}

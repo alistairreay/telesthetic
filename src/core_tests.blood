@@ -1,0 +1,668 @@
+namespace tele_core
+
+priv fn device(n: u8) -> Coordinator {
+    let id = tele_proto.PeerId.zero()
+    id.bytes[0] = n
+    id.bytes[6] = 55
+    let c = Coordinator.new(AppConfig { device_name: "desk \"$n\"", home_dir: "/test" }, id)
+    c.nonce = n.to_u64()
+    c
+}
+
+priv fn deliver(mut a: Coordinator, mut b: Coordinator, now: u64) {
+    let ops = std.mem.replace(mut a.net_ops, [])
+    for op in ops {
+        match op {
+            .Control { id, msg, .. } => {
+                assert id == b.local_id
+                b.on_control(a.local_id, msg, now)
+            },
+            .Datagram { id, packet, .. } => {
+                assert id == b.local_id
+                b.on_datagram(a.local_id, packet, now)
+                b.on_datagram(a.local_id, packet, now)
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn pair_devices(mut a: Coordinator, mut b: Coordinator) {
+    a.start_pairing(b.local_id, 11)
+    deliver(mut a, mut b, 1)
+    deliver(mut b, mut a, 2)
+    let code = tele_proto.derive_sas_code(a.local_id, b.local_id, 11, 2)
+    assert a.confirm_pairing(code, 3)
+    deliver(mut a, mut b, 4)
+    assert !b.trust.is_trusted(a.local_id)
+    assert b.confirm_pairing(code, 5)
+    deliver(mut b, mut a, 6)
+    deliver(mut a, mut b, 7)
+    assert a.trust.is_trusted(b.local_id)
+    assert b.trust.is_trusted(a.local_id)
+}
+
+priv fn cross_right(mut a: Coordinator) {
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: 1, x: 1919, y: 200, dx: 4, timestamp_us: 10 })
+}
+
+test "core requires both confirmations and deduplicates KVM" {
+    let a = device(1)
+    let b = device(2)
+    b.on_control(a.local_id, .KvmEnter { edge: 0, pos_norm_u16: 0, active_drag_window: 0, active_drag_files: false }, 0)
+    assert b.owner == .Local
+    assert b.host_ops.is_empty()
+    pair_devices(mut a, mut b)
+    let _ = std.json.decode<std.json.Value>(a.build_ui_state_json())?
+    assert combine_target_id(peer_id_lo(a.local_id), peer_id_hi(a.local_id)) == peer_num_id(a.local_id)
+    cross_right(mut a)
+    assert a.owner is .RemoteControlling { .. }
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: 5, code: 42, value: 1, timestamp_us: 12 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 8, dy: 4 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_BUTTON, code: 2, value: 1 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_SCROLL, y: -256 })
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_GESTURE, code: 3, dx: -5 })
+    deliver(mut a, mut b, 14)
+    // SimHost only injects kinds through KEY. Check gesture delivery at its queue.
+    let gestures: u32 = 0
+    for op in b.host_ops {
+        if op is .Inject(e) {
+            if e.kind == tele_host.TELE_IN_GESTURE {
+                assert e.code == 3 && e.dx == -5 && e.value == 0
+                gestures += 1
+            }
+        }
+    }
+    assert gestures == 1
+    let host = tele_host.SimHost.new()
+    execute_sim_host_ops(mut b, mut host)
+    assert host.injected.len() == 5
+    assert host.injected[1].code == 42
+    assert host.injected[2].dx == 8 && host.injected[2].dy == 4
+    assert host.injected[3].code == 2 && host.injected[3].value == 1
+    assert host.injected[4].y == -256
+    let esc: u32 = if std.os.macos() { 53 } else { 1 }
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: esc, value: 1 })
+    assert a.owner == .Local
+    deliver(mut a, mut b, 15)
+    execute_sim_host_ops(mut b, mut host)
+    assert host.release_count == 1
+    assert b.owner == .Local
+    cross_right(mut a)
+    a.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY, code: 42, value: 1 })
+    deliver(mut a, mut b, 16)
+    execute_sim_host_ops(mut b, mut host)
+    assert host.injected[6].code == 42 && host.injected[6].value == 1
+    b.disconnect(a.local_id, 17)
+    execute_sim_host_ops(mut b, mut host)
+    assert b.owner == .Local && host.release_count == 2
+    assert b.revoke_peer(a.local_id, 18)
+    assert !b.trust.is_trusted(a.local_id)
+}
+
+test "core clipboard ignores concealed snapshots and confirms OS write" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let s = tele_host.ClipboardSnapshot { meta: tele_host.TeleHostClipMeta { format: 1, is_private: 1 },
+        data: std.bytes.of_str("concealed password") }
+    a.on_clipboard_snapshot(s)
+    assert a.net_ops.is_empty()
+    s.data = std.bytes.of_str("example")
+    s.meta.is_private = 0
+    a.on_clipboard_snapshot(s)
+    deliver(mut a, mut b, 10)
+    let host = tele_host.SimHost.new()
+    execute_sim_host_ops(mut b, mut host)
+    assert host.clipboard.data == s.data
+    deliver(mut b, mut a, 12)
+    let .Some(first_version) = b.clipboard.committed_version() else {
+        assert false
+        return
+    }
+    let stale = s.data.clone()
+    s.data = std.bytes.of_str("newer")
+    a.on_clipboard_snapshot(s)
+    deliver(mut a, mut b, 13)
+    execute_sim_host_ops(mut b, mut host)
+    assert host.clipboard.data == s.data
+    if b.clipboard.committed_version() is .Some(v) { assert v.lamport > first_version.lamport } else { assert false }
+    b.on_control(a.local_id, .ClipboardEnvelope { lamport: first_version.lamport, seq: 1, format: 0,
+        sha256: std.crypto.sha256(stale), payload: stale }, 14)
+    assert b.host_ops.is_empty() && host.clipboard.data == s.data
+    deliver(mut b, mut a, 15)
+    a.catch_up(b.local_id)
+    assert a.net_ops.is_empty()
+}
+
+test "core unpark on timeout and tear down virtual display" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let host = tele_host.SimHost.new()
+    let remote = tele_host.SimHost.new()
+    a.drag = .Some(tele_host.ActiveDragWindow { title: "Editor", window: tele_host.TeleHostWindowInfo {
+        window_id: 17, width: 640, height: 480, x: 30, y: 40 } })
+    cross_right(mut a)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.parked.contains(17)
+    deliver(mut a, mut b, 12)
+    execute_sim_host_ops(mut b, mut remote)
+    assert remote.viewers.len() == 1
+    assert remote.viewers[0].borderless
+    a.tick(6000000)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.parked.len() == 0
+    assert host.streams.is_empty()
+    deliver(mut a, mut b, 6000001)
+    execute_sim_host_ops(mut b, mut remote)
+    assert remote.viewers.is_empty()
+    assert a.open_away_display(b.local_id, 1280, 720, true)
+    deliver(mut a, mut b, 6000002)
+    execute_sim_host_ops(mut b, mut remote)
+    assert remote.displays.len() == 1
+    a.close_away_display(b.local_id, 6000010)
+    deliver(mut a, mut b, 6000011)
+    execute_sim_host_ops(mut b, mut remote)
+    assert remote.displays.is_empty()
+}
+
+test "core paced file verification and transfer ownership" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let content = Vec.filled<u8>(70000, 65)
+    content[69999] = 66
+    assert a.offer_files(b.local_id, 123, ["report.txt"], [content.clone()])
+    deliver(mut a, mut b, 20)
+    assert b.files.has_transfer(123)
+    b.on_control(device(3).local_id, .FileDragChunk { transfer_id: 123, file_idx: 0, offset: 0, data: [42] }, 25)
+    assert b.files.has_transfer(123)
+    a.tick(100000)
+    deliver(mut a, mut b, 100001)
+    assert b.files.has_transfer(123)
+    a.tick(200000)
+    deliver(mut a, mut b, 200001)
+    assert !b.files.has_transfer(123)
+    let verified = false
+    for op in b.fs_ops {
+        if op is .Transfer { action, .. } {
+            if action is .VerifyAndCommit { expected_sha256, actual_sha256, .. } {
+                verified = tele_share.digest_eq(expected_sha256, actual_sha256)
+            }
+        }
+    }
+    assert verified
+    provide { std.sys.MemFs } {
+        let sink = FileSink {}
+        let ops = std.mem.replace(mut b.fs_ops, [])
+        for op in ops {
+            if op is .Transfer { id, action } {
+                if action is .VerifyAndCommit { target_path, .. } {
+                    assert !std.sys.Fs.exists(target_path)?
+                }
+                sink.apply(mut b, id, action)
+            }
+        }
+        let host = tele_host.SimHost.new()
+        execute_sim_host_ops(mut b, mut host)
+        assert host.drags.len() == 1
+        assert std.bytes.of_str(std.sys.Fs.read_text(host.drags[0].paths[0])?) == content
+        deliver(mut b, mut a, 200002)
+        assert a.outgoing.is_empty()
+    }
+}
+
+test "core persistent identity, trust and frozen layout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tele-cfg-")?
+        defer dir.close()?
+        let home = dir.path()
+        let a = device(1)
+        let b = device(2)
+        pair_devices(mut a, mut b)
+        a.config.home_dir = home.clone()
+        save_config(a.config)?
+        assert std.json.encode(load_config(.Some(home.clone()))?) == std.json.encode(a.config)
+        save_identity(home, a.local_id.bytes)?
+        assert std.sys.Fs.read_text("$home/identity.key")?.len() == 64
+        assert load_identity(home)? == .Some(a.local_id.bytes)
+        let key = b.local_id.to_hex()
+        assert a.snap_peer_edge(key, .Top, -60)
+        assert tele_layout.set_peer_pinned_away(mut a.layout, key, true)
+        save_layout(home, a.layout)?
+        save_trust(home, a.trust)?
+        let layout = load_layout(home, a.local_id.to_hex())?
+        assert load_trust(home)? == a.trust
+        assert !tele_layout.apply_spatial_update(mut layout, key, a.local_id.to_hex(), .Left, 0)
+        if tele_layout.get_peer(layout, key) is .Some(n) {
+            assert n.pos_x == -60 && n.pos_y == -1080 && n.pinned_away && !n.online
+        } else { assert false }
+    }
+}
+
+test "core tile playout through simulated away viewer" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let h = tele_host.SimHost.new()
+    assert a.open_away_display(b.local_id, 16, 16, false)
+    deliver(mut a, mut b, 10)
+    execute_sim_host_ops(mut a, mut h)
+    let sid = a.viewers.keys_view()[0]
+    let rgba = Vec.filled<u8>(1024, 88)
+    let meta = tele_host.TeleHostFrameMeta { width: 16, height: 16, codec: 1, is_keyframe: 1, pts_us: 20 }
+    b.on_frame(sid, meta, rgba, 20)
+    deliver(mut b, mut a, 30)
+    a.tick(30000)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.viewers[0].rgba.len() == 1
+    assert h.viewers[0].rgba[0].bytes == rgba
+    deliver(mut a, mut b, 31000)
+    b.disconnect(a.local_id, 32000)
+    a.disconnect(b.local_id, 32000)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.viewers.is_empty()
+}
+
+test "core IPC layout commands and UI targeting" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let id = b.local_id
+    let key = id.to_hex()
+    assert handle_command(mut a, "layout snap $key left 50", 1) == "ok"
+    assert !a.automatic(id)
+    assert handle_command(mut a, "auto-position $key on", 2) == "ok"
+    assert a.automatic(id)
+    let action = tele_host.TeleHostUiAction { target_lo: peer_id_lo(id), target_hi: peer_id_hi(id),
+        kind: tele_host.TELE_UI_ACT_MOVE_DISPLAY, arg_x: 222, arg_y: 333 }
+    a.on_ui_action(action, 3)
+    assert !a.automatic(id)
+    assert handle_command(mut a, "away on", 4) == "ok"
+    assert handle_command(mut a, "display open $key 1280 720 fullscreen", 5) == "ok"
+    let h = tele_host.SimHost.new()
+    execute_sim_host_ops(mut a, mut h)
+    assert h.viewers.len() == 1 && h.viewers[0].fullscreen
+    assert handle_command(mut a, "display close $key", 6) == "ok"
+    execute_sim_host_ops(mut a, mut h)
+    assert h.viewers.is_empty()
+    let _ = std.json.decode<std.json.Value>(handle_command(mut a, "layout show", 7))?
+    assert handle_command(mut a, "revoke $key", 8) == "ok"
+    assert !a.trust.is_trusted(id)
+    assert handle_command(mut a, "quit", 9) == "ok"
+    assert a.quit
+}
+
+test "core rejects privileged traffic before SAS and expires unanswered requests" {
+    let a = device(1)
+    let b = device(2)
+    let id = b.local_id
+    a.start_pairing(id, 42)
+    a.tick(10)
+    a.tick(120000020)
+    assert a.pending.is_none()
+    a.on_control(id, .PairConfirm { sas_code: 123456, accepted: true }, 120000021)
+    a.on_control(id, .RemoteDisplayReq { session_id: 1, display_id: 0, virtual_w: 1280, virtual_h: 720,
+        scale_milli: 2000, fps: 60 }, 120000022)
+    a.on_control(id, .FileDragOffer { transfer_id: 5, entries: [] }, 120000023)
+    a.on_control(id, .ClipboardEnvelope { lamport: 1, seq: 1, format: 0, sha256: [0; 32], payload: [1] }, 120000024)
+    assert a.host_ops.is_empty() && a.fs_ops.is_empty()
+    assert a.clipboard.lamport() == 0
+    assert a.trust.len() == 0
+}
+
+test "core BLE settling initiates ranging only for automatic peers" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let id = b.local_id
+    let h = tele_host.SimHost.new()
+    a.on_ble(id, -42, 100)
+    a.on_ble(id, -62, 200)
+    a.on_ble(id, -62, 300)
+    a.on_ble(id, -62, 400299)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.transmissions.is_empty()
+    a.on_ble(id, -62, 400301)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.transmissions.len() == 1
+    assert a.set_peer_auto_position(id.to_hex(), false)
+    a.tick(2000000)
+    a.on_ble(id, -42, 3000000)
+    a.on_ble(id, -42, 3000100)
+    a.on_ble(id, -42, 3500000)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.transmissions.len() == 1
+}
+
+priv fn stereo_round(first: u64, second: u64) -> Vec<f32> {
+    let samples = Vec.filled<f32>(8192, 0.0)
+    let up = tele_spatial.generate_chirp(0, 48000, 24, 0.12)
+    let down = tele_spatial.generate_chirp(1, 48000, 24, 0.12)
+    for i in 0..up.len() {
+        for ch in 0u64..2 {
+            samples[2 * (first + i) + ch] = up[i]
+            samples[2 * (second + i + ch * 12) + ch] = down[i]
+        }
+    }
+    samples
+}
+
+priv fn move_and_settle(mut a: Coordinator, start: u64) {
+    let sample = tele_host.TeleHostSensorSample { valid_mask: 3, accel_z: 9.81, timestamp_us: start }
+    a.on_sensor(sample)
+    a.on_sensor(tele_host.TeleHostSensorSample { timestamp_us: start + 50000, gyro_z: -1.0, ..sample })
+    a.on_sensor(tele_host.TeleHostSensorSample { timestamp_us: start + 100000, ..sample })
+    a.on_sensor(tele_host.TeleHostSensorSample { timestamp_us: start + 500000, ..sample })
+}
+
+test "IMU settling and two-way stereo ranging move an automatic peer left" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    let id = b.local_id
+    let key = id.to_hex()
+    let host = tele_host.SimHost.new()
+    let announced_left = false
+    for round in 0u64..2 {
+        let start = round * 1000000
+        move_and_settle(mut a, start)
+        execute_sim_host_ops(mut a, mut host)
+        assert host.transmissions.len() == round + 1
+        deliver(mut a, mut b, start + 501000)
+        // Independent clocks. Right microphone receives the peer 12 frames later.
+        a.on_audio(stereo_round(100, 1780), start + 510000)
+        b.on_audio(stereo_round(240, 1640), start + 800000)
+        deliver(mut b, mut a, start + 900000)
+        assert a.ranging.is_none()
+        for op in a.net_ops {
+            if op is .Control { msg, .. } {
+                if msg is .LayoutAnnounce { .. } { announced_left = true }
+            }
+        }
+    }
+    assert announced_left
+    if a.spatial.placement(peer_num_id(id)) is .Some(p) {
+        assert p.source == .Acoustic && p.edge == .Left
+    } else { assert false }
+    if tele_layout.get_peer(a.layout, key) is .Some(n) { assert n.pos_x == -1920 } else { assert false }
+    assert a.set_peer_auto_position(key, false)
+    let locked = a.build_ui_state_json()
+    move_and_settle(mut a, 2000000)
+    a.on_ble(id, -40, 2600000)
+    a.on_ble(id, -75, 2700000)
+    a.on_audio(stereo_round(100, 1780), 2800000)
+    execute_sim_host_ops(mut a, mut host)
+    assert a.ranging.is_none() && host.transmissions.len() == 2
+    assert locked == a.build_ui_state_json()
+}
+
+test "core retransmits a missing video slice with a fresh transport sequence" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    assert a.open_away_display(b.local_id, 640, 480, false)
+    deliver(mut a, mut b, 20)
+    let h = tele_host.SimHost.new()
+    execute_sim_host_ops(mut a, mut h)
+    let sid = a.viewers.keys_view()[0]
+    let data = Vec.filled<u8>(2500, 17)
+    b.on_frame(sid, tele_host.TeleHostFrameMeta { width: 640, height: 480, codec: 2, pts_us: 21, is_keyframe: 1 }, data, 22)
+    assert b.net_ops.len() == 3
+    let _ = b.net_ops.swap_remove(1)?
+    deliver(mut b, mut a, 30)
+    a.tick(21000)
+    deliver(mut a, mut b, 22000)
+    assert b.net_ops.len() == 1
+    deliver(mut b, mut a, 23000)
+    a.tick(24000)
+    execute_sim_host_ops(mut a, mut h)
+    assert h.viewers[0].encoded.len() == 1
+    assert h.viewers[0].encoded[0].bytes == data
+}
+
+@target(os: "macos")
+test "core macOS platform" {
+    assert local_os_kind() == tele_proto.OS_MACOS
+    assert local_arch_kind() == tele_proto.ARCH_AMD64 || local_arch_kind() == tele_proto.ARCH_AARCH64
+}
+
+@target(os: "linux")
+test "core Linux platform" {
+    assert local_os_kind() == tele_proto.OS_LINUX
+    assert local_arch_kind() == tele_proto.ARCH_AMD64 || local_arch_kind() == tele_proto.ARCH_ARMV7
+}
+
+test "legacy config fills missing fields and rejects malformed values" {
+    provide { std.sys.Host } {
+        let home: Option<str> = .Some("/desk")
+        let cfg = decode_config_compat("{\"device_name\":\"Studio\",\"enable_ble\":false,\"home_dir\":\"old\"}", home)?
+        assert cfg.device_name == "Studio" && cfg.home_dir == "/desk"
+        assert cfg.show_menubar_icon
+        assert !cfg.setup_completed && !cfg.enable_ble && cfg.auto_position_default && cfg.clipboard_max_mb == 16
+        for bad in ["{", "[]", "{\"setup_completed\":1}", "{\"headless\":null}", "{\"udp_port\":\"22\"}"] {
+            assert (try decode_config_compat(bad, home)) is .Err(.Config)
+        }
+    }
+}
+
+test "first run requires an unfinished graphical session" {
+    let cfg = AppConfig { device_name: "Desk", home_dir: "/test" }
+    for done in [false, true] {
+        for headless in [false, true] {
+            cfg.setup_completed = done
+            cfg.headless = headless
+            assert needs_onboarding(cfg) == (!done && !headless)
+        }
+    }
+    assert build_onboarding_plan(cfg, 0, .Off, 0, tele_proto.OS_LINUX).step == .Done
+}
+
+test "onboarding steps and platform permissions follow live capabilities" {
+    let cfg = AppConfig { device_name: "Desk", home_dir: "/test" }
+    let mac = build_onboarding_plan(cfg, tele_host.TELE_CAP_INPUT_EMULATE, .Ready, 0, tele_proto.OS_MACOS)
+    assert mac.needed && mac.step == .WelcomeDesk && mac.permissions.len() == 4
+    assert mac.permissions[0].required && mac.permissions[0].state.is_granted()
+    assert mac.permissions[1].state == .Optional && mac.permissions[2].state == .Granted
+    assert mac.permissions[3].action_target.ends_with("Privacy_Microphone")
+    let linux = build_onboarding_plan(cfg, tele_host.TELE_CAP_NATIVE_TRAY | tele_host.TELE_CAP_IMU_SENSOR,
+        .Off, 0, tele_proto.OS_LINUX)
+    assert linux.permissions.len() == 4 && linux.permissions[0].state == .Granted
+    assert linux.permissions[1].required && linux.permissions[1].state == .Missing
+    assert linux.permissions[1].action_target == "sudo usermod -aG input $$USER (then re-login)"
+    assert linux.permissions[2].state == .Optional && linux.permissions[3].state == .Granted
+    assert next_onboarding_step(mac.step) == .Permissions
+    assert next_onboarding_step(.Permissions) == .PairAndSpatial
+    assert next_onboarding_step(.PairAndSpatial) == .Done && next_onboarding_step(.Done) == .Done
+}
+
+test "setup actions update the local peer and queue config persistence" {
+    let c = device(1)
+    let json = std.json.decode<std.json.Value>(c.build_ui_state_json())?
+    assert json.get("setup_completed")?.as_bool() == .Some(false)
+    assert json.get("onboarding")?.get("step")?.as_str() == .Some("welcome_desk")
+    c.dirty = false
+    c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_OPEN_PRIVACY }, 0)
+    assert c.dirty && !c.config.setup_completed && c.fs_ops.is_empty()
+    for flags in [1u32, 2, 3, 0] {
+        c.dirty = false
+        c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_COMPLETE_SETUP, flags }, 0)
+        assert c.dirty && c.config.setup_completed
+        assert c.config.auto_position_default == (flags == 3 || flags == 0)
+        assert c.layout.peers[0].auto_position == c.config.auto_position_default
+        assert c.fs_ops.pop()? is .SaveConfig
+    }
+    assert c.build_ui_state_json().contains("\"setup_completed\":true")
+}
+
+test "desk summary shows display metrics, permission badges and ticket preview" {
+    let c = device(1)
+    let plan = build_onboarding_plan(c.config, 0, .Ready, 0, tele_proto.OS_MACOS)
+    let displays = [tele_layout.DisplayRect { id: 1, x: 0, y: 0, width: 2560, height: 1440,
+        scale_milli: 2000, refresh_mhz: 60000 }]
+    let summary = render_onboarding_summary(c.config, c.local_id, displays, plan, .Some("ticket123"), false)
+    for part in ["╭─", "2560×1440 · 60Hz · 2×", "✓", "!", "○", "[● ON]", "ticket123"] {
+        assert summary.contains(part)
+    }
+}
+
+test "non-interactive setup persists options and reset preserves identity" {
+    provide { std.sys.Host, tele_host.HostFfi, tele_net.IrohFfi } {
+        let dir = std.r#test.TempDir.with_prefix("tele-setup-")?
+        defer dir.close()?
+        let home = dir.path()
+        let opts = SetupOptions { home: .Some(home.clone()), non_interactive: true,
+            name: .Some("Laptop"), auto_position: .Some(false) }
+        let first = match run_setup_cli(opts) {
+            .Ok(summary) => move summary,
+            .Err(e) => fail e,
+        }
+        assert first.contains("[○ OFF]") && first.contains("Laptop")
+        let key = load_identity(home)?
+        assert key.is_some() && load_config(opts.home)?.setup_completed
+        opts.name = .None
+        opts.auto_position = .None
+        let second = run_setup_cli(opts).ok() ?? ""
+        assert second.contains("already complete") && second.contains("telesthetic setup --reset")
+        opts.reset = true
+        opts.auto_position = .Some(true)
+        assert (run_setup_cli(opts).ok() ?? "").contains("Setup reset")
+        let cfg = load_config(opts.home)?
+        assert !cfg.setup_completed && cfg.auto_position_default && cfg.device_name == "Laptop"
+        assert load_identity(home)? == key
+    }
+}
+
+test "menu bar visibility follows UI and command changes" {
+    let c = device(1)
+    c.dirty = false
+    c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_TOGGLE_MENUBAR }, 1)
+    assert c.dirty && !c.config.show_menubar_icon
+    assert c.fs_ops.pop()? is .SaveConfig
+    assert c.build_ui_state_json().contains("\"show_menubar_icon\":false")
+    assert handle_command(mut c, "menubar on", 2) == "ok" && c.config.show_menubar_icon
+    assert handle_command(mut c, "menubar off", 3) == "ok" && !c.config.show_menubar_icon
+    for cmd in ["menubar", "menubar yes", "menubar on off"] {
+        assert handle_command(mut c, cmd, 4) == "expected on or off"
+    }
+    assert !c.config.show_menubar_icon
+}
+
+test "offline menu bar changes persist" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tele-menu-")?
+        defer dir.close()?
+        let home = dir.path()
+        assert command_cli(home, "menubar off") == "ok"
+        assert !load_config(.Some(home.clone()))?.show_menubar_icon
+        assert command_cli(home, "menubar on") == "ok"
+        assert load_config(.Some(home.clone()))?.show_menubar_icon
+    }
+}
+
+test "UI rename validates Unicode names before saving and announcing" {
+    let c = device(1)
+    let b = device(2)
+    pair_devices(mut c, mut b)
+    c.net_ops = []
+    c.fs_ops = []
+    c.dirty = false
+    let generation = c.layout.generation
+    let action = tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_RENAME_DEVICE }
+    let name = ""
+    for _ in 0..64 { name.push("é") }
+    for bad in ["", "  ", "a\nb", "a\rb", "a\0b", "$name!"] { c.on_ui_text_action(action, bad, 1) }
+    assert !c.dirty && c.fs_ops.is_empty() && c.net_ops.is_empty()
+    c.on_ui_text_action(action, "  $name  ", 2)
+    assert c.config.device_name == name && c.dirty
+    let .Some(local) = tele_layout.get_peer(c.layout, c.local_id.to_hex()) else { fail CoreError.Config }
+    assert local.name == name
+    assert c.layout.generation == generation + 1
+    assert c.fs_ops.pop()? is .SaveLayout
+    assert c.fs_ops.pop()? is .SaveConfig
+    let .Control { id, msg, .. } = c.net_ops.pop()? else { fail CoreError.Config }
+    assert id == b.local_id && msg is .LayoutAnnounce { .. }
+}
+
+test "UI tickets validate before connecting and cancellation clears confirmation state" {
+    let c = device(1)
+    let b = device(2)
+    let key = b.local_id.to_hex()
+    let ticket = "tele1:$key"
+    let action = tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_PAIR_TICKET }
+    let long = ticket.clone()
+    for _ in 0..64 { long.push(key) }
+    c.dirty = false
+    for bad in ["tele1:", "other:$key", "$ticket x", "$ticket\nx", "$ticket\rx", long] {
+        c.on_ui_text_action(action, bad, 1)
+    }
+    assert !c.dirty && c.net_ops.is_empty()
+    c.on_ui_text_action(action, "  $ticket  ", 2)
+    let .ConnectTicket(value) = c.net_ops.pop()? else { fail CoreError.Config }
+    assert c.dirty && value == ticket
+    c.start_pairing(b.local_id, 42)
+    c.net_ops = []
+    c.on_ui_text_action(action, ticket, 3)
+    assert c.net_ops.is_empty()
+    c.local_yes = true
+    c.remote_yes = true
+    c.wait_since = 3
+    c.pair_name = "Other"
+    c.dirty = false
+    c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_PAIR_CANCEL }, 4)
+    assert c.dirty && c.pending.is_none() && c.pairing.state is .Idle
+    assert !c.local_yes && !c.remote_yes && c.wait_since == 0 && c.pair_name.is_empty()
+}
+
+test "reopening setup keeps completion and publishes the local ticket" {
+    let c = device(1)
+    c.config.setup_completed = true
+    c.local_ticket = "tele1:preview"
+    c.dirty = false
+    c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_OPEN_SETUP }, 1)
+    assert c.config.setup_completed && c.setup_reopened == 1 && c.dirty
+    assert c.build_ui_state_json().contains("\"ticket\":\"tele1:preview\"")
+}
+
+test "active displays list each peer once and close by target or all" {
+    let c = device(1)
+    let b = device(2)
+    pair_devices(mut c, mut b)
+    let id = b.local_id
+    for _ in 0..2 { assert c.open_away_display(id, 640, 480, false) }
+    assert c.build_ui_state_json().contains("\"active_displays\":[\"${id.to_hex()}\"]")
+    let close = tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_CLOSE_DISPLAY,
+        target_lo: peer_id_lo(id), target_hi: peer_id_hi(id) }
+    c.on_ui_action(close, 10)
+    assert c.streams.is_empty() && c.build_ui_state_json().contains("\"active_displays\":[]")
+    assert c.open_away_display(id, 640, 480, false)
+    c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_CLOSE_DISPLAY }, 11)
+    assert c.streams.is_empty()
+}
+
+test "desk cards share rows with relative vertical offsets and aligned permission states" {
+    let c = device(1)
+    let plan = build_onboarding_plan(c.config, 0, .Ready, 0, tele_proto.OS_MACOS)
+    let displays = [
+        tele_layout.DisplayRect { id: 7, x: 0, y: 0, width: 1920, height: 1080, is_virtual: true },
+        tele_layout.DisplayRect { id: 8, x: -1280, y: -180, width: 1280, height: 720 },
+    ]
+    let summary = render_onboarding_summary(c.config, c.local_id, displays, plan, .Some(c.local_id.to_hex()), false)
+    let rows = summary.split("\n")
+    assert rows[1] == "● 1 Desk  ● 2 Permissions  ● 3 Pair & Flow"
+    assert rows[3].starts_with("╭") && rows[3].ends_with("╮")
+    assert rows[4].starts_with("│ Display 1") && rows[4].contains("│  ╭")
+    assert rows[5].contains("1280×720") && rows[5].contains("│  │ Virtual #7")
+    assert char_len(rows[4]) == char_len(rows[5]) && char_len(rows[5]) == char_len(rows[6])
+    assert rows[6].contains("╯  │ 1920×1080")
+    assert summary.contains("!  Accessibility           missing")
+    assert summary.contains("✓  Bluetooth               granted")
+    assert summary.contains("System Settings → Privacy & Security")
+    let sas = tele_proto.format_sas_code_grouped((peer_num_id(c.local_id) % 1000000).to_u32())
+    assert summary.contains("SAS preview     $sas") && summary.contains("…")
+    assert summary.ends_with("Telesthetic is ready — tucking quietly into your menu bar / tray.")
+    c.config.show_menubar_icon = false
+    let hidden = render_onboarding_summary(c.config, c.local_id, displays, plan, .None, false)
+    assert hidden.contains("Menu bar  [○ OFF]") && hidden.contains("telesthetic menubar on")
+}

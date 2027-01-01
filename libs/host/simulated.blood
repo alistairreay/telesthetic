@@ -1,0 +1,456 @@
+namespace tele_host
+
+@derive(Copy, Eq)
+pub struct SimPoint { pub x: i32 = 0, pub y: i32 = 0 }
+pub struct SimUiTextAction { pub meta: TeleHostUiAction, pub text: str }
+pub struct SimDrag { pub origin: SimPoint, pub paths: Vec<str> }
+pub struct SimFrame { pub meta: TeleHostFrameMeta, pub bytes: Vec<u8> }
+pub struct SimStream {
+    pub id: u32
+    pub target_id: u32
+    pub is_window: bool
+    pub fps: u32
+    pub bitrate_kbps: u32
+    pub codec: u32
+    pub request_idr: bool = false
+    pub frames: Vec<SimFrame> = []
+}
+pub struct SimViewer {
+    pub id: u32
+    pub title: str
+    pub borderless: bool
+    pub fullscreen: bool
+    pub origin: SimPoint
+    pub width: u32
+    pub height: u32
+    pub encoded: Vec<SimFrame> = []
+    pub rgba: Vec<SimFrame> = []
+}
+
+// Tests can seed the clock, devices, and pending events directly.
+pub struct SimHost {
+    pub closed: bool = false
+    pub caps: u32 = 0
+    pub clock: TeleHostClock = TeleHostClock {}
+    pub displays: Vec<TeleHostDisplayInfo> = []
+    pub drag_window: Option<ActiveDragWindow> = .None
+    pub parked: Map<u32, SimPoint> = Map.new<u32, SimPoint>()
+    pub capturing: bool = false
+    pub barrier_mask: i32 = 0
+    pub input_queue: Vec<TeleHostInputEvent> = []
+    pub injected: Vec<TeleHostInputEvent> = []
+    pub release_count: u64 = 0
+    pub cursor: SimPoint = SimPoint {}
+    pub cursor_visible: bool = true
+    pub streams: Vec<SimStream> = []
+    pub viewers: Vec<SimViewer> = []
+    pub sensor: TeleHostSensorSample = TeleHostSensorSample {}
+    pub transmissions: Vec<Vec<f32>> = []
+    pub stereo: Vec<f32> = []
+    pub clipboard: ClipboardSnapshot = ClipboardSnapshot { meta: TeleHostClipMeta {}, data: [] }
+    pub marker: Vec<u8> = []
+    pub active_files: Vec<str> = []
+    pub drags: Vec<SimDrag> = []
+    pub state_json: str = "{}"
+    pub glow_mask: u32 = 0
+    pub glow_intensity: f32 = 0.0
+    pub actions: Vec<TeleHostUiAction> = []
+    pub text_actions: Vec<SimUiTextAction> = []
+    pub pumps: u64 = 0
+    priv next_id: u32 = 1
+}
+
+pub fn SimHost.new() -> SimHost { SimHost {} }
+
+pub fn SimHost.init(_headless: bool) -> SimHost { SimHost.new() }
+
+priv fn SimHost.require_open(h: SimHost) fails { HostError } {
+    if h.closed { fail HostError.Closed }
+}
+
+pub fn SimHost.close(mut h: SimHost) fails { HostError } {
+    h.require_open()?
+    h.closed = true
+    h.capturing = false
+    h.streams.clear()
+    h.viewers.clear()
+}
+
+priv fn SimHost.allocate(mut h: SimHost) -> u32 fails { HostError } {
+    loop {
+        let id = h.next_id
+        if id == std.u32.MAX { fail HostError.Busy }
+        h.next_id += 1
+        let used = false
+        for d in h.displays {
+            if d.display_id == id { used = true }
+        }
+        if !used { return id }
+    }
+}
+
+priv fn dimensions(w: u32, height: u32) fails { HostError } {
+    if w == 0 || height == 0 || w > 16384 || height > 16384 { fail HostError.InvalidArg }
+}
+
+priv fn rates(fps: u32, kbps: u32) fails { HostError } {
+    if fps == 0 || fps > 240 || kbps == 0 || kbps > 2147483 { fail HostError.InvalidArg }
+}
+
+priv fn SimHost.stream_index(h: SimHost, id: u32) -> u64 fails { HostError } {
+    for i in 0..h.streams.len() {
+        if h.streams[i].id == id { return i }
+    }
+    fail HostError.InvalidArg
+}
+
+priv fn SimHost.viewer_index(h: SimHost, id: u32) -> u64 fails { HostError } {
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].id == id { return i }
+    }
+    fail HostError.InvalidArg
+}
+
+pub fn SimHost.queue_frame(mut h: SimHost, stream_id: u32, meta: TeleHostFrameMeta, data: [u8]) fails { HostError } {
+    h.require_open()?
+    let i = h.stream_index(stream_id)?
+    if data.len() == 0 || data.len() != meta.data_len.to_u64() { fail HostError.InvalidArg }
+    h.streams[i].frames.push(SimFrame { meta, bytes: data.to_vec() })
+}
+
+pub fn SimHost.queue_stereo(mut h: SimHost, samples: [f32]) fails { HostError } {
+    h.require_open()?
+    if samples.len() % 2 != 0 { fail HostError.InvalidArg }
+    for sample in samples { h.stereo.push(sample) }
+}
+
+pub fn SimHost.list_displays(h: SimHost) -> Vec<TeleHostDisplayInfo> fails { HostError } {
+    h.require_open()?
+    h.displays.clone()
+}
+
+pub fn SimHost.clipboard_read(h: SimHost) -> ClipboardSnapshot fails { HostError } {
+    h.require_open()?
+    if h.clipboard.meta.is_private != 0 {
+        let meta = h.clipboard.meta
+        meta.data_len = 0
+        return ClipboardSnapshot { meta, data: [] }
+    }
+    h.clipboard.clone()
+}
+
+pub fn SimHost.dnd_active_files(h: SimHost) -> Vec<str> fails { HostError } {
+    h.require_open()?
+    h.active_files.clone()
+}
+
+pub fn SimHost.dnd_begin_native_drag(mut h: SimHost, x: i32, y: i32, paths: [str]) fails { HostError } {
+    h.require_open()?
+    h.dnd_begin_native_drag_raw(x, y, encode_nul_paths(paths)?)?
+}
+
+pub fn SimHost.ui_update_state_json(mut h: SimHost, json: str) fails { HostError } {
+    h.ui_update_state_json_bytes(json)?
+}
+
+pub fn SimHost.capabilities(h: SimHost) -> u32 fails { HostError } {
+    h.require_open()?
+    h.caps
+}
+
+pub fn SimHost.has_capability(h: SimHost, cap: u32) -> bool fails { HostError } {
+    (h.capabilities()? & cap) != 0
+}
+
+pub fn SimHost.advance_clock_us(mut h: SimHost, delta_us: u64) {
+    h.clock.monotonic_us += delta_us
+}
+
+pub fn SimHost.read_clock(h: SimHost) -> TeleHostClock fails { HostError } {
+    h.require_open()?
+    h.clock
+}
+
+pub fn SimHost.list_displays_into(h: SimHost, mut out_list: [TeleHostDisplayInfo]) -> u32 fails { HostError } {
+    h.require_open()?
+    let n = std.num.min(h.displays.len(), out_list.len())
+    for i in 0..n { out_list[i] = h.displays[i] }
+    n.to_u32()
+}
+
+pub fn SimHost.create_virtual_display(mut h: SimHost, width: u32, height: u32, scale_milli: u32, refresh_mhz: u32) -> u32 fails { HostError } {
+    h.require_open()?
+    dimensions(width, height)?
+    if scale_milli == 0 || refresh_mhz == 0 || refresh_mhz > 1000000 { fail HostError.InvalidArg }
+    let id = h.allocate()?
+    h.displays.push(TeleHostDisplayInfo {
+        display_id: id, width, height, scale_milli, refresh_mhz, is_virtual: 1
+    })
+    id
+}
+
+pub fn SimHost.destroy_virtual_display(mut h: SimHost, display_id: u32) fails { HostError } {
+    h.require_open()?
+    for i in 0..h.displays.len() {
+        if h.displays[i].display_id == display_id && h.displays[i].is_virtual != 0 {
+            let _ = h.displays.swap_remove(i) ?? fail HostError.InvalidArg
+            return
+        }
+    }
+    fail HostError.InvalidArg
+}
+
+pub fn SimHost.active_drag_window(h: SimHost) -> Option<ActiveDragWindow> fails { HostError } {
+    h.require_open()?
+    h.drag_window.clone()
+}
+
+pub fn SimHost.park_window(mut h: SimHost, window_id: u32, parked: bool, restore_x: i32, restore_y: i32) fails { HostError } {
+    h.require_open()?
+    if window_id == 0 { fail HostError.InvalidArg }
+    if parked {
+        h.parked.insert(window_id, SimPoint { x: restore_x, y: restore_y })
+    } else {
+        let _ = h.parked.remove(window_id)
+    }
+}
+
+pub fn SimHost.input_set_capture(mut h: SimHost, active: bool, barrier_edge_mask: i32) fails { HostError } {
+    h.require_open()?
+    h.capturing = active
+    h.barrier_mask = barrier_edge_mask
+}
+
+pub fn SimHost.input_poll(mut h: SimHost, mut out_events: [TeleHostInputEvent]) -> u32 fails { HostError } {
+    h.require_open()?
+    let n = std.num.min(h.input_queue.len(), out_events.len())
+    for i in 0..n { out_events[i] = h.input_queue[i] }
+    h.input_queue = h.input_queue.slice(n, h.input_queue.len())
+    n.to_u32()
+}
+
+pub fn SimHost.input_inject(mut h: SimHost, ev: TeleHostInputEvent) fails { HostError } {
+    h.require_open()?
+    if ev.kind < TELE_IN_POINTER_MOTION || ev.kind > TELE_IN_KEY { fail HostError.Unsupported }
+    if (ev.kind == TELE_IN_KEY && ev.code >= 256) || (ev.kind == TELE_IN_BUTTON && ev.code > 7) {
+        fail HostError.InvalidArg
+    }
+    h.injected.push(ev)
+}
+
+pub fn SimHost.input_release_all(mut h: SimHost) fails { HostError } {
+    h.require_open()?
+    h.release_count += 1
+}
+
+pub fn SimHost.cursor_warp(mut h: SimHost, x: i32, y: i32, visible: bool) fails { HostError } {
+    h.require_open()?
+    h.cursor = SimPoint { x, y }
+    h.cursor_visible = visible
+}
+
+pub fn SimHost.stream_start_capture(mut h: SimHost, target_id: u32, is_window: bool, fps: u32, bitrate_kbps: u32, preferred_codec: u32) -> u32 fails { HostError } {
+    h.require_open()?
+    rates(fps, bitrate_kbps)?
+    if target_id == 0 || preferred_codec < TELE_CODEC_TILE_NEON || preferred_codec > TELE_CODEC_HEVC {
+        fail HostError.InvalidArg
+    }
+    let id = h.allocate()?
+    h.streams.push(SimStream { id, target_id, is_window, fps, bitrate_kbps, codec: preferred_codec })
+    id
+}
+
+pub fn SimHost.stream_reconfigure(mut h: SimHost, stream_id: u32, fps: u32, bitrate_kbps: u32, request_idr: bool) fails { HostError } {
+    h.require_open()?
+    let i = h.stream_index(stream_id)?
+    rates(fps, bitrate_kbps)?
+    h.streams[i].fps = fps
+    h.streams[i].bitrate_kbps = bitrate_kbps
+    h.streams[i].request_idr = request_idr
+}
+
+pub fn SimHost.stream_poll_encoded(mut h: SimHost, stream_id: u32, mut out_data: [u8]) -> Option<EncodedFrame> fails { HostError } {
+    h.require_open()?
+    let i = h.stream_index(stream_id)?
+    let n = h.streams[i].frames.len()
+    if n == 0 { return .None }
+    let meta = h.streams[i].frames[0].meta
+    let size = h.streams[i].frames[0].bytes.len()
+    if size > out_data.len() { fail HostError.InvalidArg }
+    for j in 0..size { out_data[j] = h.streams[i].frames[0].bytes[j] }
+    h.streams[i].frames = h.streams[i].frames.slice(1, n)
+    .Some(EncodedFrame { meta, bytes_written: size.to_u32() })
+}
+
+pub fn SimHost.stream_stop_capture(mut h: SimHost, stream_id: u32) fails { HostError } {
+    h.require_open()?
+    let i = h.stream_index(stream_id)?
+    let _ = h.streams.swap_remove(i) ?? fail HostError.InvalidArg
+}
+
+pub fn SimHost.viewer_open(mut h: SimHost, mode: ViewerMode, x: i32, y: i32, width: u32, height: u32, title: str) -> u32 fails { HostError } {
+    h.require_open()?
+    dimensions(width, height)?
+    let id = h.allocate()?
+    h.viewers.push(SimViewer {
+        id, title: title.clone(), borderless: borderless_flag(mode), fullscreen: fullscreen_flag(mode),
+        origin: SimPoint { x, y }, width, height
+    })
+    id
+}
+
+pub fn SimHost.viewer_present_encoded(mut h: SimHost, viewer_id: u32, meta: TeleHostFrameMeta, data: [u8]) fails { HostError } {
+    h.require_open()?
+    let i = h.viewer_index(viewer_id)?
+    dimensions(meta.width, meta.height)?
+    if meta.data_len.to_u64() != data.len() || data.len() == 0 || meta.is_keyframe > 1 ||
+        meta.is_window > 1 || meta.codec < TELE_CODEC_TILE_NEON || meta.codec > TELE_CODEC_HEVC {
+        fail HostError.InvalidArg
+    }
+    h.viewers[i].encoded.push(SimFrame { meta, bytes: data.to_vec() })
+}
+
+pub fn SimHost.viewer_present_rgba(mut h: SimHost, viewer_id: u32, width: u32, height: u32, rgba: [u8]) fails { HostError } {
+    h.require_open()?
+    let i = h.viewer_index(viewer_id)?
+    dimensions(width, height)?
+    if rgba.len() != width.to_u64() * height.to_u64() * 4 { fail HostError.InvalidArg }
+    let meta = TeleHostFrameMeta { width, height, data_len: rgba.len().to_u32() }
+    h.viewers[i].rgba.push(SimFrame { meta, bytes: rgba.to_vec() })
+}
+
+pub fn SimHost.viewer_set_bounds(mut h: SimHost, viewer_id: u32, x: i32, y: i32, width: u32, height: u32) fails { HostError } {
+    h.require_open()?
+    let i = h.viewer_index(viewer_id)?
+    dimensions(width, height)?
+    h.viewers[i].origin = SimPoint { x, y }
+    h.viewers[i].width = width
+    h.viewers[i].height = height
+}
+
+pub fn SimHost.viewer_close(mut h: SimHost, viewer_id: u32) fails { HostError } {
+    h.require_open()?
+    let i = h.viewer_index(viewer_id)?
+    let _ = h.viewers.swap_remove(i) ?? fail HostError.InvalidArg
+}
+
+pub fn SimHost.sensor_read(h: SimHost) -> TeleHostSensorSample fails { HostError } {
+    h.require_open()?
+    h.sensor
+}
+
+pub fn SimHost.audio_ultrasonic_tx(mut h: SimHost, mono_48k: [f32]) -> TeleHostAudioStamp fails { HostError } {
+    h.require_open()?
+    if mono_48k.len() > 480000 { fail HostError.InvalidArg }
+    h.transmissions.push(mono_48k.to_vec())
+    TeleHostAudioStamp {
+        timestamp_us: h.clock.monotonic_us, sample_rate: 48000, channels: 1, frames: mono_48k.len().to_u32()
+    }
+}
+
+pub fn SimHost.audio_ultrasonic_rx(mut h: SimHost, mut out_interleaved_stereo_48k: [f32]) -> AudioRxResult fails { HostError } {
+    h.require_open()?
+    let n = std.num.min(h.stereo.len(), out_interleaved_stereo_48k.len()) / 2
+    for i in 0..n * 2 { out_interleaved_stereo_48k[i] = h.stereo[i] }
+    h.stereo = h.stereo.slice(n * 2, h.stereo.len())
+    let frames = n.to_u32()
+    let stamp = TeleHostAudioStamp { timestamp_us: h.clock.monotonic_us, sample_rate: 48000, channels: 2, frames }
+    AudioRxResult { frames, stamp }
+}
+
+pub fn SimHost.clipboard_read_into(h: SimHost, mut out_buf: [u8]) -> ClipboardRead fails { HostError } {
+    h.require_open()?
+    let snap = h.clipboard_read()?
+    if snap.data.len() > out_buf.len() { fail HostError.InvalidArg }
+    for i in 0..snap.data.len() { out_buf[i] = snap.data[i] }
+    ClipboardRead { meta: snap.meta, bytes_written: snap.data.len().to_u32() }
+}
+
+pub fn SimHost.clipboard_write(mut h: SimHost, format: u32, marker: [u8], data: [u8]) fails { HostError } {
+    h.require_open()?
+    if format < TELE_CLIP_TEXT || format > TELE_CLIP_PNG || data.len() > 2147483647 { fail HostError.InvalidArg }
+    h.clock.clipboard_gen += 1
+    let meta = TeleHostClipMeta { format, data_len: data.len().to_u32(), change_count: h.clock.clipboard_gen }
+    h.clipboard = ClipboardSnapshot { meta, data: data.to_vec() }
+    h.marker = marker.to_vec()
+}
+
+pub fn SimHost.dnd_active_files_into(h: SimHost, mut out_paths_nul_sep: [u8]) -> u32 fails { HostError } {
+    h.require_open()?
+    let used: u64 = 0
+    for path in h.active_files {
+        let bytes = std.bytes.of_str(path)
+        if used + bytes.len() + 1 > out_paths_nul_sep.len() { break }
+        for b in bytes {
+            out_paths_nul_sep[used] = b
+            used += 1
+        }
+        out_paths_nul_sep[used] = 0
+        used += 1
+    }
+    used.to_u32()
+}
+
+pub fn SimHost.dnd_begin_native_drag_raw(mut h: SimHost, x: i32, y: i32, paths_nul_sep: [u8]) fails { HostError } {
+    h.require_open()?
+    if paths_nul_sep.len() == 0 { fail HostError.InvalidArg }
+    let paths = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..paths_nul_sep.len() {
+        if paths_nul_sep[i] == 0 {
+            if i == start { fail HostError.InvalidArg }
+            paths.push(std.bytes.to_str(paths_nul_sep[start..i]) ?? fail HostError.InvalidArg)
+            start = i + 1
+        }
+    }
+    if start < paths_nul_sep.len() {
+        paths.push(std.bytes.to_str(paths_nul_sep[start..]) ?? fail HostError.InvalidArg)
+    }
+    h.drags.push(SimDrag { origin: SimPoint { x, y }, paths })
+}
+
+pub fn SimHost.ui_update_state_json_bytes(mut h: SimHost, json: [u8]) fails { HostError } {
+    h.require_open()?
+    let text = std.bytes.to_str(json) ?? fail HostError.InvalidArg
+    let _ = std.json.Value.parse(text) ?? fail HostError.InvalidArg
+    if !text.trim().starts_with("{") { fail HostError.InvalidArg }
+    h.state_json = text
+}
+
+pub fn SimHost.ui_show_edge_glow(mut h: SimHost, edge_mask: u32, intensity: f32) fails { HostError } {
+    h.require_open()?
+    if !std.f32.is_finite(intensity) { fail HostError.InvalidArg }
+    let clamped: f32 = if intensity < 0.0 { 0.0 } else if intensity > 1.0 { 1.0 } else { intensity }
+    h.glow_mask = if clamped > 0.0 { edge_mask & 15 } else { 0 }
+    h.glow_intensity = clamped
+}
+
+pub fn SimHost.ui_poll_action(mut h: SimHost) -> Option<TeleHostUiAction> fails { HostError } {
+    h.require_open()?
+    if h.actions.len() == 0 { return .None }
+    let action = h.actions[0]
+    h.actions = h.actions.slice(1, h.actions.len())
+    .Some(action)
+}
+
+pub fn SimHost.push_ui_text_action(mut h: SimHost, meta: TeleHostUiAction, text: str) fails { HostError } {
+    h.require_open()?
+    if text.len() == 0 || text.len() > 4096 { fail HostError.InvalidArg }
+    if h.text_actions.len() >= 16 { fail HostError.Busy }
+    h.text_actions.push(SimUiTextAction { meta, text: text.clone() })
+}
+
+pub fn SimHost.ui_poll_text(mut h: SimHost) -> Option<(TeleHostUiAction, str)> fails { HostError } {
+    h.require_open()?
+    if h.text_actions.len() == 0 { return .None }
+    let meta = h.text_actions[0].meta
+    let text = h.text_actions[0].text.clone()
+    h.text_actions = h.text_actions.slice(1, h.text_actions.len())
+    .Some((meta, text))
+}
+
+pub fn SimHost.ui_pump(mut h: SimHost, timeout_ms: u32) fails { HostError } {
+    h.require_open()?
+    h.pumps += 1
+    h.advance_clock_us(timeout_ms.to_u64() * 1000)
+}

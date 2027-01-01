@@ -1,0 +1,39 @@
+namespace tele_stream
+
+pub fn version() -> u32 { 1 }
+
+pub const TELE_CODEC_TILE_NEON: u8 = 1
+pub const TELE_CODEC_H264: u8 = 2
+pub const TELE_CODEC_HEVC: u8 = 3
+pub const MAX_DATAGRAM_BYTES: u64 = 1120
+pub const TILE_SIZE: u32 = 16
+pub const TILE_PIXELS: u64 = 256
+pub const TILE_RGBA_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum CodecId { TileNeon, H264, Hevc }
+
+pub fn CodecId.to_byte(id: CodecId) -> u8 {
+    match id { .TileNeon => TELE_CODEC_TILE_NEON, .H264 => TELE_CODEC_H264, .Hevc => TELE_CODEC_HEVC }
+}
+
+pub fn CodecId.from_byte(b: u8) -> Option<CodecId> {
+    match b { 1 => .Some(.TileNeon), 2 => .Some(.H264), 3 => .Some(.Hevc), _ => .None }
+}
+
+// Network byte order. Callers validate the complete fixed-size record first.
+priv fn read16(b: [u8], i: u64) -> u16 {
+    b[i].to_u16() * 256 + b[i + 1].to_u16()
+}
+
+priv fn read32(b: [u8], i: u64) -> u32 {
+    read16(b, i).to_u32() * 65536 + read16(b, i + 2).to_u32()
+}
+
+priv fn read64(b: [u8], i: u64) -> u64 {
+    read32(b, i).to_u64() * 4294967296 + read32(b, i + 4).to_u64()
+}
+
+priv fn elapsed(now: u64, then_us: u64) -> u64 {
+    if now > then_us { now - then_us } else { 0 }
+}

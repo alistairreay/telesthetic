@@ -1,0 +1,283 @@
+namespace tele_net
+pub fn version() -> u32 { 1 }
+
+@derive(Copy, Eq, Show)
+pub enum NetError {
+    InvalidArgument, InvalidState, Io, Unauthorized, Full, Timeout, NotFound, UnexpectedEvent,
+}
+
+priv fn checked(rc: i32) fails { NetError } {
+    if rc >= TELE_IROH_OK { return }
+    if rc == TELE_IROH_ERR_ARG { fail NetError.InvalidArgument }
+    if rc == TELE_IROH_ERR_STATE { fail NetError.InvalidState }
+    if rc == TELE_IROH_ERR_AUTH { fail NetError.Unauthorized }
+    if rc == TELE_IROH_ERR_FULL { fail NetError.Full }
+    if rc == TELE_IROH_ERR_TIMEOUT { fail NetError.Timeout }
+    if rc == TELE_IROH_ERR_NOTFOUND { fail NetError.NotFound }
+    fail NetError.Io
+}
+
+priv fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+@derive(Copy)
+pub struct EndpointConfig {
+    pub secret_key: Option<[u8; 32]> = .None,
+    pub enable_ble: bool = false,
+    pub enable_mdns: bool = false,
+    pub enable_relay: bool = false,
+    pub udp_port: u16 = 0,
+    pub max_datagram_bytes: u32 = 0,
+}
+
+@derive(Copy)
+pub struct Identity {
+    pub secret_key: [u8; 32],
+    pub public_key: tele_proto.PeerId,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamChannel { Control, Clipboard, Files, MediaControl }
+
+priv fn channel_id(c: StreamChannel) -> u32 {
+    match c {
+        .Control => TELE_STREAM_CONTROL,
+        .Clipboard => TELE_STREAM_CLIPBOARD,
+        .Files => TELE_STREAM_FILES,
+        .MediaControl => TELE_STREAM_MEDIA_CTRL,
+    }
+}
+
+priv fn stream_channel(n: u32) -> StreamChannel fails { NetError } {
+    if n == TELE_STREAM_CONTROL { return .Control }
+    if n == TELE_STREAM_CLIPBOARD { return .Clipboard }
+    if n == TELE_STREAM_FILES { return .Files }
+    if n == TELE_STREAM_MEDIA_CTRL { return .MediaControl }
+    fail NetError.UnexpectedEvent
+}
+
+@derive(Copy, Eq, Show)
+pub enum BleStatus { Off, Ready, Error }
+
+priv fn ble_state(rc: i32) -> BleStatus fails { NetError } {
+    checked(rc)?
+    if rc == TELE_BLE_OFF { return .Off }
+    if rc == TELE_BLE_READY { return .Ready }
+    if rc == TELE_BLE_ERROR { return .Error }
+    fail NetError.UnexpectedEvent
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiscoverySource { Mdns, Ble, Manual }
+
+priv fn source(n: u32) -> DiscoverySource fails { NetError } {
+    if n == TELE_DISC_MDNS { return .Mdns }
+    if n == TELE_DISC_BLE { return .Ble }
+    if n == TELE_DISC_MANUAL { return .Manual }
+    fail NetError.UnexpectedEvent
+}
+
+@derive(Eq, Show)
+pub struct PeerStats {
+    pub peer_id: tele_proto.PeerId,
+    pub path_mask: u32,
+    pub rtt_us: u32,
+    pub jitter_us: u32,
+    pub loss_ppm: u32,
+    pub ble_rssi_dbm: i32,
+    pub tx_datagrams: u32,
+    pub rx_datagrams: u32,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub connected: bool,
+    pub away_from_desk: bool,
+}
+
+@derive(Eq, Show)
+pub enum NetEvent {
+    PeerDiscovered { peer_id: tele_proto.PeerId, source: DiscoverySource, rssi_dbm: i32, timestamp_us: u64, payload: Vec<u8> },
+    PeerConnected { peer_id: tele_proto.PeerId, timestamp_us: u64 },
+    PeerDisconnected { peer_id: tele_proto.PeerId, timestamp_us: u64 },
+    Datagram { peer_id: tele_proto.PeerId, timestamp_us: u64, payload: Vec<u8> },
+    StreamData { peer_id: tele_proto.PeerId, timestamp_us: u64, channel: StreamChannel, payload: Vec<u8> },
+    PathChanged { peer_id: tele_proto.PeerId, timestamp_us: u64, path_mask: u32, rtt_us: u32, rssi_dbm: i32 },
+    BleState { status: BleStatus, timestamp_us: u64, payload: Vec<u8> },
+}
+
+priv fn translate(e: TeleIrohEvent, move payload: Vec<u8>) -> NetEvent fails { NetError } {
+    let peer_id = tele_proto.PeerId.from_bytes(e.peer_id)
+    let timestamp_us = e.timestamp_us
+    if e.kind == TELE_EV_PEER_CONNECTED { return .PeerConnected { peer_id, timestamp_us } }
+    if e.kind == TELE_EV_PEER_DISCONNECTED { return .PeerDisconnected { peer_id, timestamp_us } }
+    if e.kind == TELE_EV_DATAGRAM { return .Datagram { peer_id, timestamp_us, payload } }
+    if e.kind == TELE_EV_STREAM_DATA {
+        return .StreamData { peer_id, timestamp_us, channel: stream_channel(e.channel)?, payload }
+    }
+    if e.kind == TELE_EV_PEER_DISCOVERED {
+        return .PeerDiscovered { peer_id, timestamp_us, source: source(e.channel)?, rssi_dbm: e.rssi_dbm, payload }
+    }
+    if e.kind == TELE_EV_PATH_CHANGED {
+        return .PathChanged { peer_id, timestamp_us, path_mask: e.channel, rtt_us: e.rtt_us, rssi_dbm: e.rssi_dbm }
+    }
+    if e.kind == TELE_EV_BLE_STATE {
+        return .BleState { status: ble_state(e.channel.to_i32())?, timestamp_us, payload }
+    }
+    fail NetError.UnexpectedEvent
+}
+
+pub struct IrohEndpoint {
+    priv handle: u32,
+    priv keys: Identity,
+    priv scratch: Vec<u8>,
+}
+
+pub fn IrohEndpoint.create(config: EndpointConfig) -> IrohEndpoint needs { IrohFfi } fails { NetError } {
+    let cfg = TeleIrohConfig.zero()
+    if config.secret_key is .Some(key) {
+        cfg.secret_key = key
+        cfg.has_secret_key = 1
+    }
+    cfg.enable_ble = flag(config.enable_ble)
+    cfg.enable_mdns = flag(config.enable_mdns)
+    cfg.enable_relay = flag(config.enable_relay)
+    cfg.udp_port = config.udp_port
+    cfg.max_datagram_bytes = config.max_datagram_bytes
+    let id = TeleIrohIdentity.zero()
+    let handle = IrohFfi.create(cfg, mut id)
+    if handle == 0 { fail NetError.Io }
+    let keys = Identity { secret_key: id.secret_key, public_key: tele_proto.PeerId.from_bytes(id.public_key) }
+    IrohEndpoint { handle, keys, scratch: [] }
+}
+
+pub fn IrohEndpoint.identity(ep: IrohEndpoint) -> Identity { ep.keys }
+
+pub fn IrohEndpoint.local_id(ep: IrohEndpoint) -> tele_proto.PeerId needs { IrohFfi } fails { NetError } {
+    let id = tele_proto.PeerId.zero()
+    checked(IrohFfi.local_id(ep.handle, mut id.bytes))?
+    id
+}
+
+priv fn read_string(buf: [u8], n: i32) -> str fails { NetError } {
+    checked(n)?
+    try { std.bytes.to_str(buf[..n.to_u64()])? } catch {
+        std.Malformed { .. } => fail NetError.Io,
+    }
+}
+
+pub fn IrohEndpoint.export_ticket(ep: IrohEndpoint) -> str needs { IrohFfi } fails { NetError } {
+    let buf = Vec.filled<u8>(65536, 0)
+    let n = IrohFfi.export_ticket(ep.handle, mut buf)
+    read_string(buf, n)?
+}
+
+pub fn IrohEndpoint.last_error(ep: IrohEndpoint) -> str needs { IrohFfi } fails { NetError } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = IrohFfi.last_error(ep.handle, mut buf)
+    read_string(buf, n)?
+}
+
+pub fn IrohEndpoint.connect_ticket(ep: IrohEndpoint, ticket: str) -> tele_proto.PeerId needs { IrohFfi } fails { NetError } {
+    let id = tele_proto.PeerId.zero()
+    checked(IrohFfi.connect_ticket(ep.handle, ticket, mut id.bytes))?
+    id
+}
+
+pub fn IrohEndpoint.connect_peer(ep: IrohEndpoint, id: tele_proto.PeerId) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.connect_peer(ep.handle, id.bytes))?
+}
+
+pub fn IrohEndpoint.disconnect_peer(ep: IrohEndpoint, id: tele_proto.PeerId) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.disconnect_peer(ep.handle, id.bytes))?
+}
+
+pub fn IrohEndpoint.set_peer_authorized(ep: IrohEndpoint, id: tele_proto.PeerId, authorized: bool) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.set_peer_authorized(ep.handle, id.bytes, flag(authorized)))?
+}
+
+pub fn IrohEndpoint.send_datagram(ep: IrohEndpoint, id: tele_proto.PeerId, data: [u8], duplicate: bool) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.send_datagram(ep.handle, id.bytes, data, flag(duplicate)))?
+}
+
+pub fn IrohEndpoint.send_stream(ep: IrohEndpoint, id: tele_proto.PeerId, channel: StreamChannel, data: [u8]) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.send_stream(ep.handle, id.bytes, channel_id(channel), data))?
+}
+
+pub fn IrohEndpoint.poll_event(mut ep: IrohEndpoint, timeout_ms: u32) -> Option<NetEvent> needs { IrohFfi } fails { NetError } {
+    ep.poll_event_with_cap(timeout_ms, tele_proto.MAX_CONTROL_FRAME_LEN)?
+}
+
+// The bridge consumes truncated events. Reserve one extra byte to detect overflow.
+pub fn IrohEndpoint.poll_event_with_cap(mut ep: IrohEndpoint, timeout_ms: u32, cap: u64) -> Option<NetEvent> needs { IrohFfi } fails { NetError } {
+    if cap > tele_proto.MAX_CONTROL_FRAME_LEN { fail NetError.InvalidArgument }
+    let e = TeleIrohEvent.zero()
+    ep.scratch.resize_u8(cap + 1, 0)
+    let rc = IrohFfi.poll_event(ep.handle, timeout_ms, mut e, mut ep.scratch)
+    checked(rc)?
+    if rc == 0 { return .None }
+    let n = e.payload_len.to_u64()
+    if n > cap { fail NetError.Full }
+    .Some(translate(e, ep.scratch.slice(0, n))?)
+}
+
+pub fn IrohEndpoint.peer_stats(ep: IrohEndpoint, id: tele_proto.PeerId) -> PeerStats needs { IrohFfi } fails { NetError } {
+    let s = TeleIrohPeerStats.zero()
+    checked(IrohFfi.peer_stats(ep.handle, id.bytes, mut s))?
+    PeerStats {
+        peer_id: tele_proto.PeerId.from_bytes(s.peer_id), path_mask: s.path_mask,
+        rtt_us: s.rtt_us, jitter_us: s.jitter_us, loss_ppm: s.loss_ppm, ble_rssi_dbm: s.ble_rssi_dbm,
+        tx_datagrams: s.tx_datagrams, rx_datagrams: s.rx_datagrams, bytes_tx: s.bytes_tx, bytes_rx: s.bytes_rx,
+        connected: s.connected != 0, away_from_desk: s.away_from_desk != 0,
+    }
+}
+
+pub fn IrohEndpoint.ble_status(ep: IrohEndpoint) -> BleStatus needs { IrohFfi } fails { NetError } {
+    ble_state(IrohFfi.ble_status(ep.handle))?
+}
+
+priv fn close_handle(mut ep: IrohEndpoint) -> i32 needs { IrohFfi } {
+    if ep.handle == 0 { return TELE_IROH_OK }
+    let rc = IrohFfi.destroy(ep.handle)
+    ep.handle = 0
+    ep.keys.secret_key = [0; 32]
+    ep.scratch = []
+    rc
+}
+
+pub fn IrohEndpoint.destroy(mut ep: IrohEndpoint) needs { IrohFfi } fails { NetError } {
+    checked(close_handle(mut ep))?
+}
+
+pub fn IrohEndpoint.close_quiet(mut ep: IrohEndpoint) needs { IrohFfi } {
+    let _ = close_handle(mut ep)
+}
+
+pub fn is_critical_datagram(msg: tele_proto.Datagram) -> bool {
+    match msg.payload {
+        .MouseButton { .. } => true,
+        .Key { .. } => true,
+        .TrackpadGesture { phase, .. } => phase != tele_proto.PHASE_UPDATE,
+        _ => false,
+    }
+}
+
+pub fn IrohEndpoint.send_proto_datagram(ep: IrohEndpoint, id: tele_proto.PeerId, msg: tele_proto.Datagram, duplicate: bool) needs { IrohFfi } fails { NetError, tele_proto.ProtoError } {
+    ep.send_datagram(id, tele_proto.encode_datagram(msg)?, duplicate && is_critical_datagram(msg))?
+}
+
+pub fn IrohEndpoint.send_control(ep: IrohEndpoint, id: tele_proto.PeerId, msg: tele_proto.ControlMsg) needs { IrohFfi } fails { NetError, tele_proto.ProtoError } {
+    ep.send_control_on(id, .Control, msg)?
+}
+
+pub fn IrohEndpoint.send_control_on(ep: IrohEndpoint, id: tele_proto.PeerId, channel: StreamChannel,
+    msg: tele_proto.ControlMsg) needs { IrohFfi } fails { NetError, tele_proto.ProtoError } {
+    ep.send_stream(id, channel, tele_proto.encode_control(msg)?)?
+}
+
+pub fn decode_event_datagram(event: NetEvent) -> tele_proto.Datagram fails { NetError, tele_proto.ProtoError } {
+    if event is .Datagram { payload, .. } { return tele_proto.decode_datagram(payload)? }
+    fail NetError.UnexpectedEvent
+}
+
+pub fn decode_event_control(event: NetEvent) -> tele_proto.ControlMsg fails { NetError, tele_proto.ProtoError } {
+    if event is .StreamData { payload, .. } { return tele_proto.decode_control(payload)? }
+    fail NetError.UnexpectedEvent
+}

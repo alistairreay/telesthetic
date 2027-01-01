@@ -1,0 +1,276 @@
+namespace tele_net
+
+test "bridge ABI" {
+    assert std.mem.size_of<TeleIrohConfig>() == 48
+    assert std.mem.size_of<TeleIrohIdentity>() == 64
+    assert std.mem.size_of<TeleIrohPeerStats>() == 88
+    assert std.mem.size_of<TeleIrohEvent>() == 64
+}
+
+test "BLE endpoint tolerates an unavailable adapter" {
+    provide { IrohFfi } {
+        let ep = IrohEndpoint.create(EndpointConfig { enable_ble: true })?
+        defer ep.close_quiet()
+        let status = ep.ble_status()?
+        assert status == .Off || status == .Ready || status == .Error
+        ep.destroy()?
+    }
+}
+
+priv fn wait_event(mut ep: IrohEndpoint, id: tele_proto.PeerId, kind: u32) -> NetEvent needs { IrohFfi } fails { NetError } {
+    for _ in 0..100 {
+        if ep.poll_event_with_cap(100, 4096)? is .Some(event) {
+            let found = match event {
+                .PeerConnected { peer_id, .. } => peer_id == id && kind == TELE_EV_PEER_CONNECTED,
+                .PeerDisconnected { peer_id, .. } => peer_id == id && kind == TELE_EV_PEER_DISCONNECTED,
+                .Datagram { peer_id, .. } => peer_id == id && kind == TELE_EV_DATAGRAM,
+                .StreamData { peer_id, .. } => peer_id == id && kind == TELE_EV_STREAM_DATA,
+                _ => false,
+            }
+            if found { return event }
+        }
+    }
+    fail NetError.Timeout
+}
+
+priv fn verify_stats(s: PeerStats) {
+    assert s.connected && !s.away_from_desk
+    assert (s.path_mask & TELE_PATH_DIRECT_IP) != 0
+    assert s.tx_datagrams > 0 && s.rx_datagrams > 0
+    assert s.bytes_tx > 0 && s.bytes_rx > 0
+}
+
+test "control frames decode on every stream channel" {
+    let msg = tele_proto.ControlMsg.Hello {
+        proto_ver: 1, caps: 3, name: "desk", os_kind: 1, arch_kind: 1, nonce: 123,
+    }
+    for channel in [StreamChannel.Control, StreamChannel.Clipboard, StreamChannel.Files, StreamChannel.MediaControl] {
+        let event = NetEvent.StreamData {
+            peer_id: tele_proto.PeerId.zero(), timestamp_us: 0, channel, payload: tele_proto.encode_control(msg)?,
+        }
+        assert decode_event_control(event)? == msg
+    }
+}
+
+test "real QUIC ticket loopback and trust revocation" {
+    provide { IrohFfi } {
+        let cfg = EndpointConfig { enable_ble: false, enable_mdns: false, enable_relay: false }
+        let a = IrohEndpoint.create(cfg)?
+        defer a.close_quiet()
+        let b = IrohEndpoint.create(cfg)?
+        defer b.close_quiet()
+        let aid = a.local_id()?
+        let bid = b.local_id()?
+        assert aid == a.identity().public_key && bid == b.identity().public_key && aid != bid
+        assert b.connect_ticket(a.export_ticket()?)? == aid
+        a.set_peer_authorized(bid, true)?
+        b.set_peer_authorized(aid, true)?
+        let _ = wait_event(mut a, bid, TELE_EV_PEER_CONNECTED)?
+        let _ = wait_event(mut b, aid, TELE_EV_PEER_CONNECTED)?
+
+        let motion = tele_proto.Datagram.new(1, 42, .PointerMotion { dx: -27, dy: 30, seq_dup: 0 })
+        let button = tele_proto.Datagram.new(2, 43, .MouseButton { button: 1, pressed: true })
+        assert !is_critical_datagram(motion) && is_critical_datagram(button)
+        a.send_proto_datagram(bid, motion, false)?
+        assert decode_event_datagram(wait_event(mut b, aid, TELE_EV_DATAGRAM)?)? == motion
+        b.send_proto_datagram(aid, button, true)?
+        assert decode_event_datagram(wait_event(mut a, bid, TELE_EV_DATAGRAM)?)? == button
+
+        let hello = tele_proto.ControlMsg.Hello {
+            proto_ver: 1, caps: 3, name: "desk", os_kind: 1, arch_kind: 1, nonce: 123,
+        }
+        let clip = tele_proto.ControlMsg.ClipboardEnvelope {
+            lamport: 12, seq: 17, format: 0, sha256: [42; 32], payload: std.bytes.of_str("hi"),
+        }
+        a.send_control(bid, hello)?
+        let greeting = wait_event(mut b, aid, TELE_EV_STREAM_DATA)?
+        assert greeting is .StreamData { channel: .Control, .. }
+        assert decode_event_control(greeting)? == hello
+        b.send_control_on(aid, .Clipboard, clip)?
+        let clipboard = wait_event(mut a, bid, TELE_EV_STREAM_DATA)?
+        assert clipboard is .StreamData { channel: .Clipboard, .. }
+        assert decode_event_control(clipboard)? == clip
+        verify_stats(a.peer_stats(bid)?)
+        verify_stats(b.peer_stats(aid)?)
+        let store = TrustStore.new()
+        store.trust(TrustedPeer { peer_id: bid, name: "b" })
+        store.revoke_and_disconnect(a, bid)?
+        assert store.lookup(bid) is .None
+        let _ = wait_event(mut a, bid, TELE_EV_PEER_DISCONNECTED)?
+        let _ = wait_event(mut b, aid, TELE_EV_PEER_DISCONNECTED)?
+        b.destroy()?
+        a.destroy()?
+    }
+}
+
+test "quality and strict duplication thresholds" {
+    assert compute_quality_score(0, 0, 0, 0) == 0
+    assert compute_quality_score(TELE_PATH_DIRECT_IP, 0, 0, 0) == 100
+    assert compute_quality_score(TELE_PATH_RELAY, 60000, 15000, 5000) == 50
+    assert compute_quality_score(TELE_PATH_BLE, 0, 0, 1000000) == 0
+    let h = PeerLinkHealth { path_mask: TELE_PATH_DIRECT_IP, rtt_us: 60000, jitter_us: 15000, loss_ppm: 5000 }
+    assert !should_duplicate_datagram(h, true)
+    h.loss_ppm = 5001
+    assert should_duplicate_datagram(h, true)
+    h.loss_ppm = 0
+    h.jitter_us = 15001
+    assert should_duplicate_datagram(h, true)
+    h.jitter_us = 0
+    h.rtt_us = 60001
+    assert should_duplicate_datagram(h, true)
+    h.rtt_us = 0
+    h.path_mask = TELE_PATH_BLE
+    assert should_duplicate_datagram(h, true)
+    assert !should_duplicate_datagram(h, false)
+    h.path_mask = TELE_PATH_BLE | TELE_PATH_RELAY
+    assert !should_duplicate_datagram(h, true)
+}
+
+test "sequence window stale boundary reorder and wrap" {
+    let w = SeqDedupWindow.new()
+    assert w.accept(99) && w.accept(100) && !w.accept(99)
+    assert w.accept(37) && !w.accept(37) && !w.accept(36)
+    assert w.accept(164) && !w.accept(100)
+    let wrap = SeqDedupWindow.new()
+    assert wrap.accept(4294967294) && wrap.accept(0)
+    assert wrap.accept(4294967295) && !wrap.accept(4294967294)
+    assert wrap.accept(1) && !wrap.accept(0)
+}
+
+test "zero allocation packet processing and independent peer windows" {
+    let c = MultipathController.new(AwayDetectorConfig {})
+    let a = tele_proto.PeerId.zero()
+    let b = tele_proto.PeerId.from_bytes([1; 32])
+    assert c.accept(a, 0) && c.accept(b, 0)
+    let before = std.perf.heap_allocs()
+    for n in 1..1001 {
+        assert c.accept(a, n.to_u32())
+        assert !c.accept(a, n.to_u32())
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert c.accept(b, 1)
+    c.forget(a)
+    assert c.accept(a, 1)
+}
+
+test "away debounce RSSI staleness and transient glitches" {
+    let cfg = AwayDetectorConfig { enter_us: 20, exit_us: 10, ttl_us: 30, near_dbm: -80 }
+    let h = PeerLinkHealth { path_mask: TELE_PATH_RELAY }
+    h.observe_ble(-80, 10)
+    h.detect_away(cfg, true, 39)
+    h.detect_away(cfg, true, 40)
+    h.detect_away(cfg, true, 59)
+    assert !h.away_from_desk
+    h.detect_away(cfg, true, 60)
+    assert h.away_from_desk
+    h.observe_ble(-55, 61)
+    h.detect_away(cfg, true, 61)
+    h.observe_ble(-95, 65)
+    h.detect_away(cfg, true, 65)
+    h.observe_ble(-55, 67)
+    h.detect_away(cfg, true, 67)
+    h.detect_away(cfg, true, 76)
+    assert h.away_from_desk
+    h.detect_away(cfg, true, 77)
+    assert !h.away_from_desk
+}
+
+test "discovery ages BLE independently of mDNS" {
+    let t = DiscoveryTable.new()
+    let id = tele_proto.PeerId.zero()
+    t.observe(id, "desk", .Ble, -90, 10)
+    t.observe(id, "", .Ble, -45, 20)
+    t.observe(id, "desk", .Mdns, -127, 25)
+    assert t.len() == 2
+    if t.lookup(id, .Ble) is .Some(peer) {
+        assert peer.first_seen_us == 10 && peer.last_seen_us == 20
+        assert peer.name == "desk" && peer.rssi_dbm == -45
+    } else { assert false }
+    t.prune(30, 10)
+    assert t.len() == 1
+    assert t.lookup(id, .Ble) is .None
+    assert t.lookup(id, .Mdns) is .Some(_)
+    t.prune(35, 10)
+    assert t.len() == 0
+}
+
+test "pairing symmetric SAS mismatch rejection and expiration" {
+    let a = tele_proto.PeerId.zero()
+    let b = tele_proto.PeerId.from_bytes([1; 32])
+    let x = PairingSession.new(a, 100)
+    let y = PairingSession.new(b, 100)
+    let code = x.begin_with_nonces(b, "b", 1, 2, 0)?
+    assert code == y.begin_with_nonces(a, "a", 2, 1, 0)?
+    assert code < 1000000
+    if x.state is .PendingLocalConfirm { sas_display, .. } {
+        assert sas_display == tele_proto.format_sas_code_grouped(code)
+        assert sas_display.len() == 7
+    }
+    assert x.confirm_local(code, 1) && y.confirm_local(code, 2)
+    assert x.state is .Paired { .. }
+    x.reset()
+    let _ = x.begin_with_nonces(b, "b", 1, 2, 0)?
+    assert !x.confirm_local(code + 1, 1) && x.state == .Idle
+    let _ = x.begin_with_nonces(b, "b", 1, 2, 0)?
+    x.reject()
+    assert x.state == .Idle
+    let _ = x.begin_with_nonces(b, "b", 1, 2, 10)?
+    assert !x.expire_if_stale(109) && x.expire_if_stale(110)
+    assert !x.confirm_local(code, 111)
+}
+
+test "JSON trust persistence and revoke" {
+    provide { std.sys.MemFs } {
+        let s = TrustStore.new()
+        let id = tele_proto.PeerId.from_bytes([17; 32])
+        s.trust(TrustedPeer {
+            peer_id: id, name: "Ali’s desk", allow_kvm: true, allow_video: true, auto_position: true,
+        })
+        assert TrustStore.decode(s.encode())? == s
+        s.save("/trust.json")?
+        let loaded = TrustStore.load("/trust.json")?
+        assert loaded == s
+        assert loaded.len() == 1 && loaded.is_trusted(id)
+        assert loaded.peers_view()[0].peer_id == id
+        assert loaded.revoke(id) && !loaded.revoke(id)
+        assert loaded.len() == 0 && !loaded.is_trusted(id)
+        loaded.save("/trust.json")?
+        assert TrustStore.load("/trust.json")? == TrustStore.new()
+    }
+}
+
+test "random pairing uses the supplied nonce source" {
+    provide { std.sys.Random.Fixed } {
+        let a = tele_proto.PeerId.zero()
+        let b = tele_proto.PeerId.from_bytes([2; 32])
+        let session = PairingSession.new(a, 100)
+        let nonce = std.bytes.load_u64_be(std.sys.Random.bytes(8)?, 0)
+        assert session.begin_random(b, "desk", 7, 0)? == tele_proto.derive_sas_code(a, b, nonce, 7)
+        assert !session.confirm_local(tele_proto.derive_sas_code(a, b, nonce, 7), 100)
+        assert session.state == .Idle
+    }
+}
+
+test "controller updates per-peer bridge telemetry" {
+    let c = MultipathController.new(AwayDetectorConfig { enter_us: 5, exit_us: 5, ttl_us: 20 })
+    let id = tele_proto.PeerId.zero()
+    let s = PeerStats {
+        peer_id: id, connected: true, path_mask: TELE_PATH_RELAY, away_from_desk: true,
+        rtt_us: 90000, jitter_us: 10000, loss_ppm: 4000, ble_rssi_dbm: -127,
+        bytes_tx: 0, bytes_rx: 0, tx_datagrams: 0, rx_datagrams: 0,
+    }
+    assert !c.update(s, 0).away_from_desk
+    assert c.update(s, 5).away_from_desk
+    assert c.is_away_from_desk(id)
+    assert c.should_duplicate(id, true) && !c.should_duplicate(id, false)
+    c.observe_ble(id, -55, 6)
+    assert c.update(s, 6).away_from_desk
+    let h = c.update(s, 11)
+    assert !h.away_from_desk && h.quality_score == 41
+    assert should_duplicate_datagram(h, true)
+    assert !c.is_away_from_desk(id)
+    c.forget(id)
+    assert !c.should_duplicate(id, true) && !c.is_away_from_desk(id)
+    assert c.health(id) is .None
+}

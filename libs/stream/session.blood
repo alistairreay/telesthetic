@@ -1,0 +1,269 @@
+namespace tele_stream
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: i32, y: i32, width: u32, height: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Point2i { x: i32, y: i32 }
+
+@derive(Copy, Eq, Show)
+pub enum EdgeSide { Left, Right, Top, Bottom }
+
+@derive(Copy, Eq, Show)
+pub enum InputKind { Pointer, Button, Scroll, Key, Focus }
+
+@derive(Copy, Eq, Show)
+pub enum SessionError { Geometry, State, UnknownPeer, Duplicate, UnknownSession }
+
+@derive(Copy, Eq, Show)
+pub struct DisplayGeometry { width: u32, height: u32, scale_percent: u32 = 100 }
+
+priv fn Rect.valid(r: Rect) -> bool {
+    r.width > 0 && r.height > 0 &&
+    r.x.to_i64() + r.width.to_i64() <= 2147483648 &&
+    r.y.to_i64() + r.height.to_i64() <= 2147483648
+}
+
+priv fn mapped_axis(p: i32, origin: i32, size: u32, dest: i32, span: u32) -> i32 {
+    let offset = std.num.clamp(p.to_i64() - origin.to_i64(), 0, size.to_i64() - 1)
+    let scaled = offset.to_u64() * span.to_u64() / size.to_u64()
+    (dest.to_i64() + scaled.to_i64()).to_i32()
+}
+
+// All coordinates are desktop pixels. Clamp captured drags to the proxy interior.
+pub fn remap_proxy_point(proxy: Rect, source: Rect, p: Point2i) -> Result<Point2i, SessionError> {
+    if !proxy.valid() || !source.valid() { return .Err(.Geometry) }
+    .Ok(Point2i {
+        x: mapped_axis(p.x, proxy.x, proxy.width, source.x, source.width),
+        y: mapped_axis(p.y, proxy.y, proxy.height, source.y, source.height)
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowTeleportState {
+    Idle,
+    DragApproachingEdge { local_window_id: u64, target_peer: u64, edge: EdgeSide,
+        original_bounds: Rect, approach_started_us: u64 },
+    Teleporting { session_id: u64, local_window_id: u64, remote_peer: u64, edge: EdgeSide,
+        original_bounds: Rect, remote_bounds: Rect, parked: bool },
+    Returning { session_id: u64, local_window_id: u64, remote_peer: u64, restore_bounds: Rect }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TeleportAction {
+    Park(u64), StartCapture { session_id: u64, window: u64 },
+    OpenProxy { session_id: u64, peer: u64, bounds: Rect },
+    SyncBounds { session_id: u64, bounds: Rect },
+    CloseProxy(u64), StopCapture(u64), Unpark { window: u64, bounds: Rect }
+}
+
+pub struct WindowTeleportController {
+    priv current: WindowTeleportState = .Idle, priv heartbeat_us: u64 = 0, priv timeout_us: u64
+}
+
+pub fn WindowTeleportController.new(timeout_us: u64) -> WindowTeleportController {
+    WindowTeleportController { timeout_us }
+}
+
+pub fn WindowTeleportController.state(c: WindowTeleportController) -> WindowTeleportState {
+    c.current
+}
+
+pub fn WindowTeleportController.approach(mut c: WindowTeleportController, window: u64,
+    peer: u64, edge: EdgeSide, bounds: Rect, now: u64) -> Result<(), SessionError> {
+    if !(c.current is .Idle | .DragApproachingEdge { .. }) { return .Err(.State) }
+    if !bounds.valid() { return .Err(.Geometry) }
+    c.current = .DragApproachingEdge { local_window_id: window, target_peer: peer, edge,
+        original_bounds: bounds, approach_started_us: now }
+    .Ok(())
+}
+
+pub fn WindowTeleportController.cancel(mut c: WindowTeleportController) {
+    if c.current is .DragApproachingEdge { .. } { c.current = .Idle }
+}
+
+pub fn WindowTeleportController.cross(mut c: WindowTeleportController, session_id: u64,
+    remote_bounds: Rect, now: u64) -> Result<Vec<TeleportAction>, SessionError> {
+    let .DragApproachingEdge { local_window_id, target_peer, edge, original_bounds, .. } =
+        c.current else { return .Err(.State) }
+    if !remote_bounds.valid() { return .Err(.Geometry) }
+    c.current = .Teleporting { session_id, local_window_id, remote_peer: target_peer,
+        edge, original_bounds, remote_bounds, parked: true }
+    c.heartbeat_us = now
+    let actions = Vec.new<TeleportAction>()
+    actions.push(.Park(local_window_id))
+    actions.push(.StartCapture { session_id, window: local_window_id })
+    actions.push(.OpenProxy { session_id, peer: target_peer, bounds: remote_bounds })
+    .Ok(actions)
+}
+
+pub fn WindowTeleportController.resize_proxy(mut c: WindowTeleportController,
+    id: u64, bounds: Rect) -> Result<Vec<TeleportAction>, SessionError> {
+    let .Teleporting { session_id, local_window_id, remote_peer, edge, original_bounds, .. } =
+        c.current else { return .Err(.State) }
+    if id != session_id { return .Err(.UnknownSession) }
+    if !bounds.valid() { return .Err(.Geometry) }
+    c.current = .Teleporting { session_id, local_window_id, remote_peer, edge,
+        original_bounds, remote_bounds: bounds, parked: true }
+    let actions = Vec.new<TeleportAction>()
+    actions.push(.SyncBounds { session_id, bounds })
+    .Ok(actions)
+}
+
+pub fn WindowTeleportController.remap_remote_pointer(c: WindowTeleportController,
+    id: u64, p: Point2i) -> Result<Point2i, SessionError> {
+    let .Teleporting { session_id, original_bounds, remote_bounds, .. } =
+        c.current else { return .Err(.State) }
+    if id != session_id { return .Err(.UnknownSession) }
+    remap_proxy_point(remote_bounds, original_bounds, p)
+}
+
+pub fn WindowTeleportController.drag_back(mut c: WindowTeleportController) -> Vec<TeleportAction> {
+    let actions = Vec.new<TeleportAction>()
+    if c.current is .Teleporting { session_id, local_window_id, remote_peer, original_bounds, .. } {
+        c.current = .Returning { session_id, local_window_id, remote_peer, restore_bounds: original_bounds }
+        actions.push(.CloseProxy(session_id))
+        actions.push(.StopCapture(session_id))
+    }
+    actions
+}
+
+pub fn WindowTeleportController.restore(mut c: WindowTeleportController) -> Vec<TeleportAction> {
+    let actions = c.drag_back()
+    if c.current is .Returning { local_window_id, restore_bounds, .. } {
+        actions.push(.Unpark { window: local_window_id, bounds: restore_bounds })
+    }
+    c.current = .Idle
+    actions
+}
+
+pub fn WindowTeleportController.disconnect(mut c: WindowTeleportController, peer: u64) -> Vec<TeleportAction> {
+    let matches = match c.current {
+        .Idle => false,
+        .DragApproachingEdge { target_peer, .. } => peer == target_peer,
+        .Teleporting { remote_peer, .. } => peer == remote_peer,
+        .Returning { remote_peer, .. } => peer == remote_peer
+    }
+    if matches { c.restore() } else { [] }
+}
+
+pub fn WindowTeleportController.heartbeat(mut c: WindowTeleportController, id: u64, now: u64) {
+    if c.current is .Teleporting { session_id, .. } {
+        if id == session_id { c.heartbeat_us = std.num.max(now, c.heartbeat_us) }
+    }
+}
+
+pub fn WindowTeleportController.tick(mut c: WindowTeleportController, now: u64) -> Vec<TeleportAction> {
+    if (c.current is .Teleporting { .. } | .Returning { .. }) &&
+        elapsed(now, c.heartbeat_us) >= c.timeout_us { return c.restore() }
+    []
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayMode { Physical, VirtualHiDpi }
+
+@derive(Copy, Eq, Show)
+pub struct DisplaySession {
+    session_id: u64, peer: u64, mode: DisplayMode, viewport: DisplayGeometry,
+    ready: Option<DisplayGeometry> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayAction {
+    Subscribe(DisplaySession),
+    MatchResolution { session_id: u64, viewport: DisplayGeometry },
+    Present { session_id: u64, geometry: DisplayGeometry },
+    Teardown { session_id: u64, peer: u64, at_us: u64 }
+}
+
+pub struct AwayDisplayManager {
+    priv away: bool = false, priv peers: Set<u64>, priv sessions: Map<u64, DisplaySession>
+}
+
+pub fn AwayDisplayManager.new() -> AwayDisplayManager {
+    AwayDisplayManager { peers: Set.new<u64>(), sessions: Map.new<u64, DisplaySession>() }
+}
+
+pub fn AwayDisplayManager.register_peer(mut m: AwayDisplayManager, peer: u64) -> bool {
+    m.peers.insert(peer)
+}
+
+pub fn AwayDisplayManager.session(m: AwayDisplayManager, id: u64) -> Option<DisplaySession> {
+    m.sessions.lookup(id)
+}
+
+priv fn DisplayGeometry.valid(g: DisplayGeometry) -> bool {
+    g.width > 0 && g.height > 0 && g.scale_percent > 0
+}
+
+pub fn AwayDisplayManager.subscribe(mut m: AwayDisplayManager, session_id: u64, peer: u64,
+    mode: DisplayMode, viewport: DisplayGeometry) -> Result<Vec<DisplayAction>, SessionError> {
+    if !m.away { return .Err(.State) }
+    if !m.peers.contains(peer) { return .Err(.UnknownPeer) }
+    if m.sessions.contains(session_id) { return .Err(.Duplicate) }
+    if !viewport.valid() { return .Err(.Geometry) }
+    let s = DisplaySession { session_id, peer, mode, viewport }
+    m.sessions.insert(session_id, s)
+    let actions = Vec.new<DisplayAction>()
+    actions.push(.Subscribe(s))
+    .Ok(actions)
+}
+
+pub fn AwayDisplayManager.stream_ready(mut m: AwayDisplayManager, session_id: u64,
+    geometry: DisplayGeometry) -> Result<Vec<DisplayAction>, SessionError> {
+    let .Some(s) = m.session(session_id) else { return .Err(.UnknownSession) }
+    if !geometry.valid() { return .Err(.Geometry) }
+    let actions = Vec.new<DisplayAction>()
+    if s.mode == .VirtualHiDpi && s.viewport != geometry {
+        actions.push(.MatchResolution { session_id, viewport: s.viewport })
+    } else {
+        m.sessions.insert(session_id, DisplaySession { ready: .Some(geometry), ..s })
+        actions.push(.Present { session_id, geometry })
+    }
+    .Ok(actions)
+}
+
+pub fn AwayDisplayManager.resize_viewport(mut m: AwayDisplayManager, session_id: u64,
+    viewport: DisplayGeometry) -> Result<Vec<DisplayAction>, SessionError> {
+    let .Some(s) = m.session(session_id) else { return .Err(.UnknownSession) }
+    if !viewport.valid() { return .Err(.Geometry) }
+    let actions = Vec.new<DisplayAction>()
+    let ready = s.ready
+    if s.mode == .VirtualHiDpi && s.viewport != viewport {
+        actions.push(.MatchResolution { session_id, viewport })
+        ready = .None
+    }
+    m.sessions.insert(session_id, DisplaySession { viewport, ready, ..s })
+    .Ok(actions)
+}
+
+pub fn AwayDisplayManager.teardown(mut m: AwayDisplayManager, session_id: u64,
+    at_us: u64) -> Option<DisplayAction> {
+    let .Some(s) = m.sessions.remove(session_id) else { return .None }
+    .Some(.Teardown { session_id, peer: s.peer, at_us })
+}
+
+priv fn AwayDisplayManager.close_matching(mut m: AwayDisplayManager, peer: Option<u64>,
+    now: u64) -> Vec<DisplayAction> {
+    let actions = Vec.new<DisplayAction>()
+    let ids = m.sessions.keys_view().to_vec()
+    for id in ids {
+        if m.session(id) is .Some(s) {
+            if peer.is_none() || peer == .Some(s.peer) {
+                if m.teardown(id, now) is .Some(action) { actions.push(action) }
+            }
+        }
+    }
+    actions
+}
+
+pub fn AwayDisplayManager.disconnect(mut m: AwayDisplayManager, peer: u64, now: u64) -> Vec<DisplayAction> {
+    if !m.peers.remove(peer) { return [] }
+    m.close_matching(.Some(peer), now)
+}
+
+pub fn AwayDisplayManager.set_away_from_desk(mut m: AwayDisplayManager, away: bool,
+    now: u64) -> Vec<DisplayAction> {
+    m.away = away
+    if away { [] } else { m.close_matching(.None, now) }
+}

@@ -1,0 +1,17 @@
+/// Telesthetic workspace — clean-slate, zero-dependency (except iroh + BLE)
+/// decentralized Universal Control, spatial auto-positioning, window teleport,
+/// file drag-and-drop, clipboard sync, and away-from-desk display streaming.
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "libs/proto",
+        "libs/layout",
+        "libs/spatial",
+        "libs/stream",
+        "libs/share",
+        "libs/net",
+        "libs/host",
+        "src",
+        "cmd/telesthetic",
+    ]
+}

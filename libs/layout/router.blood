@@ -1,0 +1,265 @@
+namespace tele_layout
+
+@derive(Eq, Show)
+pub struct EdgeCrossing {
+    pub from_peer: str,
+    pub to_peer: str,
+    pub exit_edge: Edge,
+    pub entry_edge: Edge,
+    pub to_display_id: u32,
+    pub target_x: i32,
+    pub target_y: i32,
+    pub pos_norm_u16: u16,
+    pub carry_dx: i32,
+    pub carry_dy: i32,
+    pub src_scale_milli: u32,
+    pub dst_scale_milli: u32,
+}
+
+priv fn rounded(num: i64, den: i64) -> i32 {
+    let half = den / 2
+    narrow(if num < 0 { (num - half) / den } else { (num + half) / den })
+}
+
+pub fn scale_to_logical(val: i32, scale_milli: u32) -> i32 {
+    rounded(val.to_i64() * 1000, scale(scale_milli))
+}
+
+pub fn logical_to_native(val: i32, scale_milli: u32) -> i32 {
+    rounded(val.to_i64() * scale(scale_milli), 1000)
+}
+
+pub fn scale_motion_delta(delta: i32, src_scale_milli: u32, dst_scale_milli: u32) -> i32 {
+    rounded(delta.to_i64() * scale(dst_scale_milli), scale(src_scale_milli))
+}
+
+@derive(Copy)
+priv struct Motion {
+    priv x: i32,
+    priv y: i32,
+    priv dx: i32,
+    priv dy: i32,
+}
+
+@derive(Copy)
+priv struct Exit {
+    priv edge: Edge,
+    priv x: i32,
+    priv y: i32,
+    priv dx: i32,
+    priv dy: i32,
+}
+
+priv fn distance(p: i32, start: i32, size: u32, delta: i32) -> i64 {
+    let offset = p.to_i64() - start.to_i64()
+    if delta < 0 { offset + 1 } else { size.to_i64() - offset }
+}
+
+// Compare times to the first outside pixels without floating point.
+// A diagonal that hits the exact corner has no shared edge pixel.
+priv fn first_exit(d: DisplayRect, m: Motion) -> Option<Exit> {
+    let tx = distance(m.x, d.x, d.width, m.dx)
+    let ty = distance(m.y, d.y, d.height, m.dy)
+    let ax = m.dx.to_i64().abs()
+    let ay = m.dy.to_i64().abs()
+    if tx > ax && ty > ay { return .None }
+    if tx * ay == ty * ax { return .None }
+    let horizontal = tx * ay < ty * ax
+    let t = if horizontal { tx } else { ty }
+    let speed = if horizontal { ax } else { ay }
+    let sx = (m.dx.to_i64() * t / speed).to_i32()
+    let sy = (m.dy.to_i64() * t / speed).to_i32()
+    let edge = if horizontal {
+        if m.dx < 0 { Edge.Left } else { Edge.Right }
+    } else {
+        if m.dy < 0 { Edge.Top } else { Edge.Bottom }
+    }
+    .Some(Exit {
+        edge: edge, x: m.x.saturating_add(sx), y: m.y.saturating_add(sy),
+        dx: m.dx - sx, dy: m.dy - sy,
+    })
+}
+
+priv fn containing(n: PeerNode, x: i32, y: i32) -> Option<DisplayRect> {
+    for d in n.displays {
+        if d.contains_native(x, y) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn last_pixel(start: i32, size: u32) -> i32 {
+    narrow(start.to_i64() + size.to_i64() - 1)
+}
+
+priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> Option<EdgeCrossing> {
+    let a = display_bounds(src, n.pos_x, n.pos_y)
+    if a.is_empty() { return .None }
+    let side = hit.edge is .Left | .Right
+    let offset = if side { hit.y.to_i64() - src.y.to_i64() } else { hit.x.to_i64() - src.x.to_i64() }
+    let start = if side { a.min_y } else { a.min_x }
+    let end = if side { a.max_y } else { a.max_x }
+    // Keep sub-logical pixels until conversion to destination pixels. Floor
+    // only for the half-open overlap test, so 39.5 stays below a seam at 40.
+    let dpi = scale(src.scale_milli)
+    let whole = offset * 1000 / dpi
+    let along = std.num.min(end - 1, narrow(start.to_i64() + whole))
+    let fraction = (offset * 1000 % dpi).to_u64()
+    for other in c.peers {
+        if other.peer_key == n.peer_key || !is_on_desk(other) { continue }
+        for dst in other.displays {
+            let b = display_bounds(dst, other.pos_x, other.pos_y)
+            if contact(a, b) != .Some(hit.edge) { continue }
+            let lo = if side { b.min_y } else { b.min_x }
+            let hi = if side { b.max_y } else { b.max_x }
+            if along < lo || along >= hi { continue }
+            let dst_dpi = scale(dst.scale_milli)
+            let extra = fraction * dst_dpi.to_u64() / dpi.to_u64()
+            let tangent = rounded((along - lo).to_i64() * dst_dpi + extra.to_i64(), 1000)
+            let right = last_pixel(dst.x, dst.width)
+            let bottom = last_pixel(dst.y, dst.height)
+            let x = match hit.edge {
+                .Left => right,
+                .Right => dst.x,
+                _ => std.num.min(right, dst.x.saturating_add(tangent)),
+            }
+            let y = match hit.edge {
+                .Top => bottom,
+                .Bottom => dst.y,
+                _ => std.num.min(bottom, dst.y.saturating_add(tangent)),
+            }
+            // KvmEnter maps the normalized position directly onto the entry display.
+            let dst_offset = if side { y.to_i64() - dst.y.to_i64() } else { x.to_i64() - dst.x.to_i64() }
+            let dst_len = if side { dst.height.to_i64() } else { dst.width.to_i64() }
+            let norm = rounded(dst_offset * 65535, std.num.max<i64>(1, dst_len - 1))
+            return .Some(EdgeCrossing {
+                from_peer: n.peer_key.clone(), to_peer: other.peer_key.clone(),
+                exit_edge: hit.edge, entry_edge: hit.edge.opposite(),
+                to_display_id: dst.id, target_x: x, target_y: y,
+                pos_norm_u16: norm.to_u16(),
+                carry_dx: scale_motion_delta(hit.dx, src.scale_milli, dst.scale_milli),
+                carry_dy: scale_motion_delta(hit.dy, src.scale_milli, dst.scale_milli),
+                src_scale_milli: src.effective_scale_milli(), dst_scale_milli: dst.effective_scale_milli(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn detect_edge_crossing(c: LayoutCanvas, active_peer_key: str, cursor_x: i32, cursor_y: i32, dx: i32, dy: i32) -> Option<EdgeCrossing> {
+    let .Some(n) = lookup(c, active_peer_key) else { return .None }
+    if !is_on_desk(n) { return .None }
+    let m = Motion { x: cursor_x, y: cursor_y, dx: dx, dy: dy }
+    // Internal monitor seams consume motion but never count as remote hops.
+    for _ in 0..n.displays.len() {
+        let .Some(src) = containing(n, m.x, m.y) else { return .None }
+        let .Some(hit) = first_exit(src, m) else { return .None }
+        if containing(n, hit.x, hit.y) is .None {
+            return transfer(c, n, src, hit)
+        }
+        m = Motion { x: hit.x, y: hit.y, dx: hit.dx, dy: hit.dy }
+    }
+    .None
+}
+
+priv fn visited(path: Vec<EdgeCrossing>, key: str) -> bool {
+    for hop in path {
+        if hop.from_peer == key || hop.to_peer == key { return true }
+    }
+    false
+}
+
+pub fn route_chained_crossing(c: LayoutCanvas, active_peer_key: str, cursor_x: i32, cursor_y: i32, dx: i32, dy: i32, max_hops: u32) -> Vec<EdgeCrossing> {
+    let path = Vec.new<EdgeCrossing>()
+    let key = active_peer_key.clone()
+    let m = Motion { x: cursor_x, y: cursor_y, dx: dx, dy: dy }
+    for _ in 0..max_hops {
+        let .Some(hop) = detect_edge_crossing(c, key, m.x, m.y, m.dx, m.dy) else { break }
+        if visited(path, hop.to_peer) { break }
+        key = hop.to_peer.clone()
+        m = Motion { x: hop.target_x, y: hop.target_y, dx: hop.carry_dx, dy: hop.carry_dy }
+        path.push(move hop)
+        if m.dx == 0 && m.dy == 0 { break }
+    }
+    path
+}
+
+priv fn write_display(mut w: std.json.Writer, d: DisplayRect) {
+    w.begin_object()
+    w.field("id", d.id)
+    w.field("x", d.x)
+    w.field("y", d.y)
+    w.field("width", d.width)
+    w.field("height", d.height)
+    w.field("scale_milli", d.scale_milli)
+    w.field("refresh_mhz", d.refresh_mhz)
+    w.field("is_virtual", d.is_virtual)
+    w.field("logical_x", d.logical_x())
+    w.field("logical_y", d.logical_y())
+    w.field("logical_width", d.logical_width())
+    w.field("logical_height", d.logical_height())
+    w.end_object()
+}
+
+priv fn write_peer(mut w: std.json.Writer, c: LayoutCanvas, n: PeerNode) {
+    w.begin_object()
+    w.field("peer_key", n.peer_key)
+    w.field("is_local", n.peer_key == c.local_peer_key)
+    w.field("name", n.name)
+    w.field("pos_x", n.pos_x)
+    w.field("pos_y", n.pos_y)
+    w.field("auto_position", n.auto_position)
+    w.field("manual_locked", n.manual_locked)
+    w.field("away_from_desk", n.away_from_desk)
+    w.field("pinned_away", n.pinned_away)
+    w.field("online", n.online)
+    w.field("barrier_mask", barrier_edge_mask(c, n.peer_key))
+    let b = canvas_bounds(n)
+    w.key("bounds")
+    w.begin_object()
+    w.field("min_x", b.min_x)
+    w.field("min_y", b.min_y)
+    w.field("max_x", b.max_x)
+    w.field("max_y", b.max_y)
+    w.field("width", b.width())
+    w.field("height", b.height())
+    w.end_object()
+    w.key("displays")
+    w.begin_array()
+    for d in n.displays { write_display(mut w, d) }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_target(mut w: std.json.Writer, t: AwayDisplayTarget) {
+    w.begin_object()
+    w.field("peer_key", t.peer_key)
+    w.field("name", t.name)
+    w.field("online", t.online)
+    w.field("pinned", t.pinned)
+    w.field("away_from_desk", t.away_from_desk)
+    w.field("recommended_width", t.recommended_width)
+    w.field("recommended_height", t.recommended_height)
+    w.field("recommended_scale_milli", t.recommended_scale_milli)
+    w.field("recommended_fps", t.recommended_fps)
+    w.field("physical_display_count", t.physical_display_count)
+    w.end_object()
+}
+
+pub fn to_state_json(c: LayoutCanvas) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("generation", c.generation)
+    w.field("local_peer_key", c.local_peer_key)
+    w.field("local_barrier_mask", local_barrier_edge_mask(c))
+    w.key("peers")
+    w.begin_array()
+    for n in c.peers { write_peer(mut w, c, n) }
+    w.end_array()
+    w.key("away_targets")
+    w.begin_array()
+    let targets = away_display_targets(c, 0, 0, 0)
+    for t in targets { write_target(mut w, t) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

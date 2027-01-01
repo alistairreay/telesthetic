@@ -1,0 +1,15 @@
+[package]
+name = "telesthetic_iroh"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "telesthetic_iroh"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+iroh = { version = "1", features = ["unstable-custom-transports"] }
+iroh-ble-transport = "0.6.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net"] }
+bytes = "1"
+futures-lite = "2"

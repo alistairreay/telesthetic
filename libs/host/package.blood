@@ -1,0 +1,20 @@
+Package {
+    name: "tele_host"
+    caps: [.Clock, .Fs, .Env, .Scheduler]
+    ffi: Ffi {
+        symbols: ["tele_host_*"]
+        macos: Link {
+            c_sources: ["mac/host_mac.m", "mac/input_mac.m", "mac/display_mac.m", "mac/viewer_mac.m", "mac/audio_sensor_mac.m", "mac/share_mac.m", "mac/canvas_mac.m", "mac/onboarding_views_mac.m", "mac/onboarding_mac.m", "mac/ui_mac.m"]
+            include_dirs: ["include", "mac"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation", "AppKit", "CoreGraphics", "CoreFoundation", "CoreVideo", "CoreMedia", "ScreenCaptureKit", "VideoToolbox", "Metal", "QuartzCore", "CoreAudio", "AudioToolbox", "IOKit", "ApplicationServices"]
+            libs: ["objc", "m", "pthread"]
+        }
+        linux: Link {
+            c_sources: ["linux/host_linux.c", "linux/input_linux.c", "linux/display_linux.c", "linux/audio_sensor_linux.c", "linux/share_linux.c", "linux/ui_linux.c"]
+            include_dirs: ["include", "linux"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
+            libs: ["m", "pthread", "dl"]
+        }
+    }
+}

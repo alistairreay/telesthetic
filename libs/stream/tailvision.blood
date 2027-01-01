@@ -1,0 +1,237 @@
+namespace tele_stream
+
+@derive(Copy, Eq, Show)
+pub enum ContentKind { StaticDesktop, TextScroll, MotionVideo }
+
+@derive(Copy, Eq, Show)
+pub struct ContentMetrics {
+    dirty_tile_ratio_pm: u32 = 0, frame_delta_energy: u32 = 0,
+    pointer_velocity_px_s: u32 = 0, scroll_velocity_px_s: u32 = 0
+}
+
+@derive(Copy)
+pub struct ContentClassifier {
+    priv kind: ContentKind = .StaticDesktop, static_streak: u32 = 0
+}
+
+pub fn ContentClassifier.new() -> ContentClassifier { ContentClassifier {} }
+
+pub fn ContentClassifier.classify(mut c: ContentClassifier, m: ContentMetrics) -> ContentKind {
+    if m.scroll_velocity_px_s > 0 {
+        c.kind = .TextScroll
+    } else if m.frame_delta_energy >= 180 || m.dirty_tile_ratio_pm >= 450 {
+        c.kind = .MotionVideo
+    } else if m.pointer_velocity_px_s > 0 || m.frame_delta_energy > 0 || m.dirty_tile_ratio_pm > 0 {
+        if c.kind != .MotionVideo { c.kind = .TextScroll }
+    } else {
+        if c.static_streak < 1000000 { c.static_streak += 1 }
+        let hold: u32 = if c.kind == .MotionVideo { 6 } else { 3 }
+        if c.static_streak >= hold { c.kind = .StaticDesktop }
+        return c.kind
+    }
+    c.static_streak = 0
+    c.kind
+}
+
+@derive(Copy, Eq, Show)
+pub enum BandwidthUsage { Underusing, Normal, Overusing }
+
+@derive(Copy)
+priv struct Sample { arrival_us: u64, delay_ms: f64 }
+
+// Regression on relative arrival times keeps large clock epochs out of the sums.
+priv fn trendline_slope(samples: [Sample], now: u64) -> f64 {
+    if samples.len() < 5 { return 0.0 }
+    let sx = 0.0
+    let sy = 0.0
+    let xx = 0.0
+    let xy = 0.0
+    for p in samples {
+        let x = -elapsed(now, p.arrival_us).to_f64() / 1000.0
+        sx += x
+        sy += p.delay_ms
+        xx += x * x
+        xy += x * p.delay_ms
+    }
+    let n = samples.len().to_f64()
+    let variance = n * xx - sx * sx
+    if variance <= 0.0 { 0.0 } else { (n * xy - sx * sy) / variance }
+}
+
+pub struct TrendlineBwe {
+    priv rate: u32, priv burst_group_us: u64, priv started: bool = false,
+    priv send_us: u64 = 0, priv arrival_us: u64 = 0, priv last_update: u64 = 0,
+    priv accumulated: f64 = 0.0, priv smooth: f64 = 0.0, priv slope: f64 = 0.0,
+    priv window: Vec<Sample>, priv slot: u64 = 0, priv threshold_ms: f64 = 6.0,
+    priv over_us: u64 = 0, priv state: BandwidthUsage = .Normal,
+    priv relay: bool = false, priv loss: u32 = 0
+}
+
+pub fn TrendlineBwe.new(initial_kbps: u32, burst_group_us: u64) -> TrendlineBwe {
+    TrendlineBwe { rate: std.num.clamp(initial_kbps, 250, 60000),
+        burst_group_us: std.num.max(1, burst_group_us), window: [] }
+}
+
+pub fn TrendlineBwe.usage(b: TrendlineBwe) -> BandwidthUsage { b.state }
+pub fn TrendlineBwe.estimated_bitrate_kbps(b: TrendlineBwe) -> u32 { b.rate }
+pub fn TrendlineBwe.trend_slope(b: TrendlineBwe) -> f64 { b.slope }
+
+pub fn TrendlineBwe.on_loss_report(mut b: TrendlineBwe, loss_permille: u32, is_relay: bool) {
+    b.loss = loss_permille
+    b.relay = is_relay
+    if is_relay { b.rate = std.num.min(b.rate, 8000) }
+    if b.loss >= 10 {
+        let percent: u32 = if b.loss >= 50 { 60 } else { 85 }
+        b.rate = std.num.max(250, b.rate * percent / 100)
+        b.state = .Overusing
+    }
+}
+
+// First packets anchor burst groups. Ignore reordered feedback and intra-burst spacing.
+pub fn TrendlineBwe.on_packet_feedback(mut b: TrendlineBwe, sent: u64, arrival: u64) {
+    if !b.started {
+        b.started = true
+        b.send_us = sent
+        b.arrival_us = arrival
+        b.last_update = arrival
+        return
+    }
+    let ds = elapsed(sent, b.send_us)
+    if ds < b.burst_group_us || arrival <= b.arrival_us { return }
+    let da = arrival - b.arrival_us
+    b.send_us = sent
+    b.arrival_us = arrival
+    b.accumulated += (da.to_f64() - ds.to_f64()) / 1000.0
+    b.smooth += (b.accumulated - b.smooth) * 0.25
+    let point = Sample { arrival_us: arrival, delay_ms: b.smooth }
+    if b.window.len() < 20 { b.window.push(point) } else {
+        b.window[b.slot] = point
+        b.slot = (b.slot + 1) % 20
+    }
+    b.slope = trendline_slope(b.window, arrival)
+    // Project delay growth over 100 ms. Exclude spikes from noise learning.
+    let signal = b.slope * 100.0
+    let magnitude = if signal < 0.0 { -signal } else { signal }
+    if magnitude < b.threshold_ms + 3.0 {
+        b.threshold_ms += (magnitude - b.threshold_ms) * 0.02
+        if b.threshold_ms < 2.0 { b.threshold_ms = 2.0 }
+        if b.threshold_ms > 12.0 { b.threshold_ms = 12.0 }
+    }
+    if signal > b.threshold_ms {
+        b.over_us = std.num.min(100000, b.over_us + std.num.min(da, 10000))
+    } else { b.over_us = 0 }
+    let previous = b.state
+    b.state = if b.over_us >= 20000 || b.loss >= 10 { .Overusing }
+        else if signal < -b.threshold_ms { .Underusing } else { .Normal }
+    let dt = elapsed(arrival, b.last_update)
+    if b.state == .Overusing {
+        if previous != .Overusing || dt >= 200000 {
+            b.rate = std.num.max(250, b.rate * 3 / 4)
+            b.last_update = arrival
+        }
+    } else if dt >= 50000 && b.over_us == 0 {
+        let ceiling: u32 = if b.relay { 8000 } else { 60000 }
+        b.rate = std.num.min(ceiling, b.rate + 500)
+        b.last_update = arrival
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NetworkTelemetry {
+    rtt_us: u64 = 0, jitter_us: u64 = 0, loss_permille: u32 = 0,
+    client_decode_us: u64 = 0, is_relay: bool = false, now_us: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct EncoderDecision {
+    target_fps: u32, target_bitrate_kbps: u32, qp_hint: u8, scale_percent: u8,
+    request_idr: bool, content_kind: ContentKind, usage: BandwidthUsage
+}
+
+@derive(Copy)
+pub struct EncoderActuator {
+    priv classifier: ContentClassifier, priv scale: u8 = 100,
+    priv recovering: bool = false, priv last_idr: u64 = 0
+}
+
+pub fn EncoderActuator.new() -> EncoderActuator {
+    EncoderActuator { classifier: ContentClassifier.new() }
+}
+
+pub fn EncoderActuator.decide(mut a: EncoderActuator, metrics: ContentMetrics,
+    bwe: TrendlineBwe, net: NetworkTelemetry) -> EncoderDecision {
+    let content_kind = a.classifier.classify(metrics)
+    let usage = bwe.usage()
+    let idle = content_kind == .StaticDesktop
+    let bad = usage == .Overusing || net.loss_permille >= 30
+    let severe = net.is_relay || net.client_decode_us > 25000 || net.loss_permille >= 100 ||
+        net.jitter_us > 30000 || net.rtt_us > 200000 || bwe.rate < 2000
+    let limited = bad || severe || net.jitter_us > 5000 || net.rtt_us > 50000 ||
+        net.client_decode_us > 8300 || bwe.rate < 12000
+    let scale_percent: u8 = if severe { if bwe.rate < 2000 { 50 } else { 75 } } else { 100 }
+    let target_fps: u32 = if idle {
+        if a.classifier.static_streak >= 10 { 1 } else { 10 }
+    } else if severe { 30 } else if limited { 60 } else { 120 }
+    let ceiling: u32 = if idle { 400 } else if severe { 6000 } else if limited { 18000 } else { 60000 }
+    let budget = if bad { bwe.rate * 3 / 4 } else { bwe.rate }
+    let request_idr = scale_percent != a.scale || bad != a.recovering ||
+        (bad && elapsed(net.now_us, a.last_idr) >= 500000)
+    if request_idr { a.last_idr = net.now_us }
+    a.recovering = bad
+    a.scale = scale_percent
+    EncoderDecision { target_fps, target_bitrate_kbps: std.num.min(ceiling, budget),
+        qp_hint: if idle { 18 } else if severe { 36 } else if limited { 28 } else { 21 },
+        scale_percent, request_idr, content_kind, usage }
+}
+
+// One byte costs 8000 token units at kbps * microseconds. Preserve fractional credit.
+@derive(Copy)
+pub struct FramePacer {
+    priv rate: u64, priv cap: u64, priv tokens: u64, priv updated: u64,
+    priv queued: u64 = 0
+}
+
+pub fn FramePacer.new(kbps: u32, burst_bytes: u32, now: u64) -> FramePacer {
+    let cap = std.num.max(1, burst_bytes.to_u64()) * 8000
+    FramePacer { rate: std.num.max(1, kbps.to_u64()), cap, tokens: cap, updated: now }
+}
+
+priv fn FramePacer.refill(mut p: FramePacer, now: u64) {
+    if now <= p.updated { return }
+    let dt = std.num.min(now - p.updated, p.cap / p.rate + 1)
+    p.tokens = std.num.min(p.cap, p.tokens + dt * p.rate)
+    p.updated = now
+}
+
+pub fn FramePacer.set_rate(mut p: FramePacer, kbps: u32, now: u64) {
+    p.refill(now)
+    p.rate = std.num.max(1, kbps.to_u64())
+}
+
+pub fn FramePacer.enqueue_frame(mut p: FramePacer, bytes: u64) -> bool {
+    if bytes > std.u64.MAX - p.queued { return false }
+    p.queued += bytes
+    true
+}
+
+pub fn FramePacer.available_bytes(mut p: FramePacer, now: u64) -> u64 {
+    p.refill(now)
+    std.num.min(p.queued, p.tokens / 8000)
+}
+
+pub fn FramePacer.can_send(mut p: FramePacer, bytes: u64, now: u64) -> bool {
+    bytes > 0 && bytes <= p.available_bytes(now)
+}
+
+pub fn FramePacer.next_send_delay_us(mut p: FramePacer, bytes: u64, now: u64) -> u64 {
+    if bytes == 0 || bytes > p.queued || bytes > p.cap / 8000 { return std.u64.MAX }
+    p.refill(now)
+    (elapsed(bytes * 8000, p.tokens) + p.rate - 1) / p.rate
+}
+
+pub fn FramePacer.consume(mut p: FramePacer, bytes: u64, now: u64) -> bool {
+    if !p.can_send(bytes, now) { return false }
+    p.tokens -= bytes * 8000
+    p.queued -= bytes
+    true
+}

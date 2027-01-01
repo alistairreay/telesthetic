@@ -1,0 +1,201 @@
+namespace telesthetic
+
+priv fn help_text() -> str {
+    std.text.join([
+        "Telesthetic — shared desktops",
+        "Usage: telesthetic [command] [--home DIR]",
+        "",
+        "  daemon [--headless] [--no-menubar|--no-tray] [--no-ble] [--no-relay] [--port N] [--name NAME] [--once] [--skip-setup]",
+        "  setup [--name NAME] [--auto-position on|off] [--non-interactive] [--reset]",
+        "  status [--json]",
+        "  ticket",
+        "  pair TICKET [--name NAME]",
+        "  accept CODE",
+        "  revoke PEER-HEX",
+        "  layout show",
+        "  layout snap PEER left|right|top|bottom [OFFSET]",
+        "  auto-position PEER on|off",
+        "  menubar on|off",
+        "  away on|off|list",
+        "  display open PEER [--virtual WxH] [--fullscreen]",
+        "  display close PEER",
+        "  doctor [--json]",
+        "  --help, -h, help",
+        "  --version, -V, version",
+        "",
+        "Without a command, starts the daemon.",
+    ], "\n")
+}
+
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("telesthetic: $message")
+    1
+}
+
+priv fn output(s: str) -> u8 needs { std.sys.Stdio } {
+    if !s.is_empty() && (try std.sys.Stdio.write_out("$s\n")).is_err() { return error("stdout unavailable") }
+    0
+}
+
+priv fn report(result: Result<str, tele_core.CoreError>) -> u8 needs { std.sys.Stdio } {
+    match result {
+        .Ok(s) => output(s),
+        .Err(e) => error("operation failed (${std.text.show(e)})"),
+    }
+}
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn virtual_size(s: str) -> Option<str> {
+    let parts = s.split("x")
+    if parts.len() != 2 { return .None }
+    for part in parts {
+        if !digits(part) { return .None }
+        let parsed: Option<u64> = try std.num.parse_u64(part)
+        let .Some(n) = parsed else { return .None }
+        if n == 0 || n > 8192 { return .None }
+    }
+    .Some(std.text.join(parts, " "))
+}
+
+priv fn valid_shape(words: Vec<str>) -> bool {
+    let n = words.len()
+    match words[0] {
+        "daemon" | "setup" | "doctor" | "status" | "ticket" => n == 1,
+        "pair" | "accept" | "revoke" | "away" | "menubar" => n == 2,
+        "auto-position" => n == 3,
+        "display" => n == 3 && (words[1] == "open" || words[1] == "close"),
+        "layout" => (n == 2 && words[1] == "show") || ((n == 4 || n == 5) && words[1] == "snap"),
+        _ => false,
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random,
+    std.sys.Clock, tele_host.HostFfi, tele_net.IrohFfi } {
+    let verb = if args.is_empty() { "daemon" } else { args[0].clone() }
+    if args.len() == 1 {
+        if verb == "-h" || verb == "--help" || verb == "help" { return output(help_text()) }
+        if verb == "-V" || verb == "--version" || verb == "version" { return output(tele_core.TELE_VERSION) }
+    }
+    let words = Vec.new<str>()
+    words.push(verb.clone())
+    let home: Option<str> = .None
+    let name: Option<str> = .None
+    let port: Option<u16> = .None
+    let size: Option<str> = .None
+    let setup = tele_core.SetupOptions {}
+    let skip_setup = false
+    let once = false
+    let headless = false
+    let no_icon = false
+    let no_ble = false
+    let no_relay = false
+    let full = false
+    let json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--home" || arg == "--virtual" || arg == "--name" || arg == "--port" || arg == "--auto-position" {
+            if i == args.len() || args[i].starts_with("--") || args[i].trim().is_empty() {
+                return error("missing value for $arg")
+            }
+            let value = args[i]
+            i += 1
+            if arg == "--home" && verb != "doctor" && home.is_none() { home = .Some(value.clone()) }
+            else if arg == "--name" && name.is_none() && (verb == "daemon" || verb == "pair" || verb == "setup") {
+                name = .Some(value.clone())
+            } else if arg == "--auto-position" && verb == "setup" && setup.auto_position.is_none() {
+                if value != "on" && value != "off" { return error("--auto-position expects on or off") }
+                setup.auto_position = .Some(value == "on")
+            }
+            else if arg == "--port" && verb == "daemon" {
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(n) = parsed else { return error("invalid port") }
+                if !digits(value) || n > 65535 { return error("port must be 0–65535") }
+                port = .Some(n.to_u16())
+            } else if arg == "--virtual" && verb == "display" {
+                size = virtual_size(value)
+                if size.is_none() { return error("expected --virtual WxH (1–8192 per side)") }
+            } else { return error("unexpected $arg for $verb") }
+        } else if arg == "--json" && (verb == "status" || verb == "doctor") { json = true }
+        else if arg == "--reset" && verb == "setup" && !setup.reset { setup.reset = true }
+        else if arg == "--non-interactive" && verb == "setup" && !setup.non_interactive { setup.non_interactive = true }
+        else if arg == "--skip-setup" && verb == "daemon" && !skip_setup { skip_setup = true }
+        else if arg == "--headless" && verb == "daemon" { headless = true }
+        else if (arg == "--no-menubar" || arg == "--no-tray") && verb == "daemon" { no_icon = true }
+        else if arg == "--no-ble" && verb == "daemon" { no_ble = true }
+        else if arg == "--no-relay" && verb == "daemon" { no_relay = true }
+        else if arg == "--once" && verb == "daemon" { once = true }
+        else if arg == "--fullscreen" && verb == "display" { full = true }
+        else if arg.starts_with("-") && !(verb == "layout" && words.len() == 4 && digits(arg[1..arg.len()])) {
+            return error("unexpected option $arg")
+        } else {
+            if arg.trim().is_empty() || arg.contains(" ") { return error("expected a single argument or peer ID") }
+            words.push(arg.clone())
+        }
+    }
+    if !valid_shape(words) { return error("invalid command or arguments for '$verb'. See telesthetic --help") }
+    if verb == "doctor" { return output(tele_core.doctor_cli(json)) }
+    if verb == "setup" {
+        setup.home = home
+        setup.name = name
+        return report(tele_core.run_setup_cli(setup))
+    }
+    if verb == "daemon" {
+        let .Ok(cfg) = try tele_core.load_config(home) else { return error("cannot load config.json") }
+        if skip_setup {
+            cfg.setup_completed = true
+            if (try tele_core.save_config(cfg)).is_err() { return error("cannot save config.json") }
+        }
+        if name is .Some(s) { cfg.device_name = s.clone() }
+        if port is .Some(n) { cfg.udp_port = n }
+        if headless { cfg.headless = true }
+        if no_icon { cfg.show_menubar_icon = false }
+        if no_ble { cfg.enable_ble = false }
+        if no_relay { cfg.enable_relay = false }
+        return report(tele_core.run_daemon_cli(cfg, once))
+    }
+    let dir = tele_core.resolve_home_dir(home)
+    if verb == "ticket" { return report(tele_core.ticket_cli(dir)) }
+    if verb == "status" {
+        let status = tele_core.status_cli(dir, json)
+        if status.starts_with("{\"error\"") { return error(status) }
+        return output(status)
+    }
+    if verb == "accept" && (words[1].len() != 6 || !digits(words[1])) { return error("expected six digits") }
+    if verb == "menubar" && words[1] != "on" && words[1] != "off" { return error("menubar expects on or off") }
+    if verb == "away" && words[1] != "on" && words[1] != "off" && words[1] != "list" {
+        return error("expected away on, off or list")
+    }
+    if verb == "auto-position" && words[2] != "on" && words[2] != "off" {
+        return error("auto-position expects on or off")
+    }
+    if verb == "pair" && name is .Some(s) { words.push(s.clone()) }
+    if verb == "display" {
+        if words[1] == "close" && (full || size.is_some()) { return error("display options require open") }
+        if words[1] == "open" {
+            words.push(size ?? "1920 1080")
+            if full { words.push("fullscreen") }
+        }
+    }
+    let reply = tele_core.command_cli(dir, std.text.join(words, " "))
+    if reply == "ok" || reply.starts_with("{") || (verb == "pair" && reply.len() == 64) { return output(reply) }
+    error("$verb failed: $reply")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, tele_host.HostFfi, tele_net.IrohFfi } { run(std.os.args()) }
+}
+
+test "virtual display dimensions are positive and bounded" {
+    assert virtual_size("1920x1080") == .Some("1920 1080")
+    for bad in ["", "0x720", "10x", "10x20x30", "-1x10", "8193x50"] {
+        assert virtual_size(bad).is_none()
+    }
+}

@@ -1,0 +1,225 @@
+namespace tele_net
+
+pub struct DiscoveredPeer {
+    pub peer_id: tele_proto.PeerId,
+    pub name: str,
+    pub source: DiscoverySource,
+    pub rssi_dbm: i32,
+    pub first_seen_us: u64,
+    pub last_seen_us: u64,
+}
+
+pub struct DiscoveryTable {
+    pub peers: Vec<DiscoveredPeer>,
+}
+
+pub fn DiscoveryTable.new() -> DiscoveryTable { DiscoveryTable { peers: [] } }
+
+pub fn DiscoveryTable.len(table: DiscoveryTable) -> u64 { table.peers.len() }
+
+pub fn DiscoveryTable.lookup(table: DiscoveryTable, id: tele_proto.PeerId, via: DiscoverySource) -> Option<view DiscoveredPeer> {
+    for i in 0..table.peers.len() {
+        if table.peers[i].peer_id == id && table.peers[i].source == via {
+            return table.peers.get_view(i)
+        }
+    }
+    .None
+}
+
+// Age each source independently so mDNS cannot keep an old BLE reading alive.
+pub fn DiscoveryTable.observe(mut table: DiscoveryTable, id: tele_proto.PeerId, name: str,
+    via: DiscoverySource, rssi_dbm: i32, now: u64) {
+    for i in 0..table.peers.len() {
+        if table.peers[i].peer_id == id && table.peers[i].source == via {
+            if now < table.peers[i].last_seen_us { return }
+            table.peers[i].last_seen_us = now
+            table.peers[i].rssi_dbm = rssi_dbm
+            if name.len() > 0 { table.peers[i].name = name.clone() }
+            return
+        }
+    }
+    table.peers.push(DiscoveredPeer {
+        peer_id: id, name: name.clone(), source: via, rssi_dbm,
+        first_seen_us: now, last_seen_us: now,
+    })
+}
+
+pub fn DiscoveryTable.prune(mut table: DiscoveryTable, now: u64, ttl_us: u64) {
+    table.peers.retain(|p| elapsed(now, p.last_seen_us) < ttl_us)
+}
+
+@derive(Eq, Show)
+pub enum PairingState {
+    Idle,
+    PendingLocalConfirm {
+        peer_id: tele_proto.PeerId, device_name: str, local_nonce: u64, remote_nonce: u64,
+        sas_code: u32, sas_display: str, started_us: u64,
+    },
+    Paired { peer_id: tele_proto.PeerId, device_name: str, paired_us: u64 },
+}
+
+pub struct PairingSession {
+    priv local_id: tele_proto.PeerId,
+    pub state: PairingState,
+    pub timeout_us: u64,
+}
+
+pub fn PairingSession.new(local_id: tele_proto.PeerId, timeout_us: u64) -> PairingSession {
+    PairingSession { local_id, state: .Idle, timeout_us }
+}
+
+pub fn PairingSession.begin_with_nonces(mut s: PairingSession, peer_id: tele_proto.PeerId,
+    device_name: str, local_nonce: u64, remote_nonce: u64, now: u64) -> u32 fails { NetError } {
+    if s.state != .Idle { fail NetError.InvalidState }
+    if peer_id == s.local_id { fail NetError.InvalidArgument }
+    let sas_code = tele_proto.derive_sas_code(s.local_id, peer_id, local_nonce, remote_nonce)
+    s.state = .PendingLocalConfirm {
+        peer_id, device_name: device_name.clone(), local_nonce, remote_nonce, sas_code,
+        sas_display: tele_proto.format_sas_code_grouped(sas_code), started_us: now,
+    }
+    sas_code
+}
+
+pub fn PairingSession.begin_random(mut s: PairingSession, peer_id: tele_proto.PeerId,
+    device_name: str, remote_nonce: u64, now: u64) -> u32 needs { std.sys.Random } fails { NetError, std.os.Errno } {
+    let nonce = std.bytes.load_u64_be(std.sys.Random.bytes(8)?, 0)
+    s.begin_with_nonces(peer_id, device_name, nonce, remote_nonce, now)?
+}
+
+pub fn PairingSession.reset(mut s: PairingSession) { s.state = .Idle }
+
+pub fn PairingSession.reject(mut s: PairingSession) {
+    if s.state is .PendingLocalConfirm { .. } { s.reset() }
+}
+
+pub fn PairingSession.expire_if_stale(mut s: PairingSession, now: u64) -> bool {
+    if s.state is .PendingLocalConfirm { started_us, .. } {
+        if elapsed(now, started_us) >= s.timeout_us {
+            s.reset()
+            return true
+        }
+    }
+    false
+}
+
+pub fn PairingSession.confirm_local(mut s: PairingSession, code: u32, now: u64) -> bool {
+    if s.expire_if_stale(now) { return false }
+    if s.state is .PendingLocalConfirm { peer_id, device_name, sas_code, .. } {
+        if code == sas_code {
+            s.state = .Paired { peer_id, device_name: device_name.clone(), paired_us: now }
+            return true
+        }
+        s.reset()
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct TrustedPeer {
+    pub peer_id: tele_proto.PeerId,
+    pub name: str,
+    pub allow_kvm: bool = false,
+    pub allow_clipboard: bool = false,
+    pub allow_files: bool = false,
+    pub allow_video: bool = false,
+    pub allow_spatial: bool = false,
+    pub auto_position: bool = false,
+}
+
+@derive(std.Json)
+priv struct StoredPeer {
+    peer_id: str,
+    name: str,
+    allow_kvm: bool,
+    allow_clipboard: bool,
+    allow_files: bool,
+    allow_video: bool,
+    allow_spatial: bool,
+    auto_position: bool,
+}
+
+@derive(Eq, Show)
+pub struct TrustStore {
+    priv peers: Vec<TrustedPeer>,
+}
+
+pub fn TrustStore.new() -> TrustStore { TrustStore { peers: [] } }
+
+pub fn TrustStore.len(store: TrustStore) -> u64 { store.peers.len() }
+
+pub fn TrustStore.peers_view(store: TrustStore) -> [TrustedPeer] { store.peers }
+
+pub fn TrustStore.is_trusted(store: TrustStore, id: tele_proto.PeerId) -> bool {
+    store.lookup(id) is .Some(_)
+}
+
+pub fn TrustStore.lookup(store: TrustStore, id: tele_proto.PeerId) -> Option<view TrustedPeer> {
+    for i in 0..store.peers.len() {
+        if store.peers[i].peer_id == id { return store.peers.get_view(i) }
+    }
+    .None
+}
+
+pub fn TrustStore.trust(mut store: TrustStore, move peer: TrustedPeer) {
+    for i in 0..store.peers.len() {
+        if store.peers[i].peer_id == peer.peer_id {
+            store.peers[i] = peer
+            return
+        }
+    }
+    store.peers.push(peer)
+}
+
+pub fn TrustStore.revoke(mut store: TrustStore, id: tele_proto.PeerId) -> bool {
+    let n = store.peers.len()
+    store.peers.retain(|p| p.peer_id != id)
+    n != store.peers.len()
+}
+
+pub fn TrustStore.revoke_and_disconnect(mut store: TrustStore, ep: IrohEndpoint, id: tele_proto.PeerId) needs { IrohFfi } fails { NetError } {
+    let _ = store.revoke(id)
+    ep.disconnect_peer(id)?
+}
+
+pub fn TrustStore.encode(store: TrustStore) -> str {
+    let rows = Vec.new<StoredPeer>()
+    for p in store.peers {
+        rows.push(StoredPeer {
+            peer_id: p.peer_id.to_hex(), name: p.name.clone(),
+            allow_kvm: p.allow_kvm, allow_clipboard: p.allow_clipboard, allow_files: p.allow_files,
+            allow_video: p.allow_video, allow_spatial: p.allow_spatial, auto_position: p.auto_position,
+        })
+    }
+    std.json.encode(rows)
+}
+
+pub fn TrustStore.decode(text: str) -> TrustStore fails { std.json.Bad, tele_proto.ProtoError, NetError } {
+    let rows = std.json.decode<Vec<StoredPeer>>(text)?
+    let store = TrustStore.new()
+    for p in rows {
+        let peer_id = tele_proto.PeerId.from_hex(p.peer_id)?
+        if store.lookup(peer_id) is .Some(_) { fail NetError.InvalidArgument }
+        store.trust(TrustedPeer {
+            peer_id, name: p.name.clone(),
+            allow_kvm: p.allow_kvm, allow_clipboard: p.allow_clipboard, allow_files: p.allow_files,
+            allow_video: p.allow_video, allow_spatial: p.allow_spatial, auto_position: p.auto_position,
+        })
+    }
+    store
+}
+
+pub fn TrustStore.load(path: str) -> TrustStore needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, tele_proto.ProtoError, NetError } {
+    TrustStore.decode(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn TrustStore.save(store: TrustStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    try { file.write_all(store.encode())? } catch {
+        e => {
+            file.abort()
+            fail e
+        },
+    }
+    file.commit()?
+}

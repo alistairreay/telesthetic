@@ -1,0 +1,301 @@
+namespace tele_host
+
+pub fn version() -> u32 { 1 }
+
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    Unsupported, PermissionDenied, InvalidArg, Io, Busy, InitFailed, Closed, Unknown { code: i32 }
+}
+
+pub fn host_error_from_code(code: i32) -> HostError {
+    if code == TELE_HOST_ERR_UNSUP { return .Unsupported }
+    if code == TELE_HOST_ERR_PERM { return .PermissionDenied }
+    if code == TELE_HOST_ERR_ARG { return .InvalidArg }
+    if code == TELE_HOST_ERR_IO { return .Io }
+    if code == TELE_HOST_ERR_BUSY { return .Busy }
+    .Unknown { code }
+}
+
+pub struct ActiveDragWindow { pub window: TeleHostWindowInfo, pub title: str }
+@derive(Copy, Eq)
+pub struct EncodedFrame { pub meta: TeleHostFrameMeta, pub bytes_written: u32 }
+@derive(Copy, Eq)
+pub struct AudioRxResult { pub frames: u32, pub stamp: TeleHostAudioStamp }
+@derive(Copy, Eq)
+pub struct ClipboardRead { pub meta: TeleHostClipMeta, pub bytes_written: u32 }
+pub struct ClipboardSnapshot { pub meta: TeleHostClipMeta, pub data: Vec<u8> }
+
+pub fn encode_nul_paths(paths: [str]) -> Vec<u8> fails { HostError } {
+    if paths.len() == 0 { fail HostError.InvalidArg }
+    let out = Vec.new<u8>()
+    for path in paths {
+        if path.len() == 0 || path.contains("\0") { fail HostError.InvalidArg }
+        out.push_bytes(path)
+        out.push(0)
+    }
+    out
+}
+
+pub fn decode_c_title(raw: [u8]) -> str {
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0 { n += 1 }
+    std.bytes.to_str(raw[..n]) ?? ""
+}
+
+pub fn decode_nul_paths(raw: [u8]) -> Vec<str> {
+    let paths = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0 {
+            if i > start { paths.push(decode_c_title(raw[start..i])) }
+            start = i + 1
+        }
+    }
+    if start < raw.len() { paths.push(decode_c_title(raw[start..])) }
+    paths
+}
+
+priv fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+priv fn status(code: i32) fails { HostError } {
+    if code < 0 { fail host_error_from_code(code) }
+}
+
+priv fn count(code: i32) -> u32 fails { HostError } {
+    status(code)?
+    code.to_u32()
+}
+
+priv fn created(id: u32) -> u32 fails { HostError } {
+    if id == 0 { fail HostError.InitFailed }
+    id
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewerMode { Windowed, Borderless, FullscreenSpace }
+
+priv fn borderless_flag(mode: ViewerMode) -> bool { mode == ViewerMode.Borderless }
+priv fn fullscreen_flag(mode: ViewerMode) -> bool { mode == ViewerMode.FullscreenSpace }
+
+pub linear struct LiveHost { priv handle: u32 }
+
+pub fn LiveHost.init(headless: bool) -> LiveHost needs { HostFfi } fails { HostError } {
+    LiveHost { handle: created(HostFfi.init(flag(headless)))? }
+}
+
+pub fn LiveHost.close(move h: LiveHost) needs { HostFfi } fails { HostError } {
+    let LiveHost { handle } = move h
+    status(HostFfi.shutdown(handle))?
+}
+
+pub fn LiveHost.handle(h: LiveHost) -> u32 { h.handle }
+
+pub fn LiveHost.close_quiet(move h: LiveHost) needs { HostFfi } {
+    let LiveHost { handle } = move h
+    let _ = HostFfi.shutdown(handle)
+}
+
+pub fn LiveHost.has_capability(h: LiveHost, cap: u32) -> bool needs { HostFfi } {
+    (h.capabilities() & cap) != 0
+}
+
+pub fn LiveHost.capabilities(h: LiveHost) -> u32 needs { HostFfi } {
+    HostFfi.capabilities(h.handle)
+}
+
+pub fn LiveHost.read_clock(h: LiveHost) -> TeleHostClock needs { HostFfi } fails { HostError } {
+    let clock = TeleHostClock {}
+    status(HostFfi.read_clock(h.handle, mut clock))?
+    clock
+}
+
+pub fn LiveHost.list_displays_into(h: LiveHost, mut out_list: [TeleHostDisplayInfo]) -> u32 needs { HostFfi } fails { HostError } {
+    count(HostFfi.list_displays(h.handle, mut out_list))?
+}
+
+pub fn LiveHost.create_virtual_display(h: LiveHost, width: u32, height: u32, scale_milli: u32, refresh_mhz: u32) -> u32 needs { HostFfi } fails { HostError } {
+    created(HostFfi.create_virtual_display(h.handle, width, height, scale_milli, refresh_mhz))?
+}
+
+pub fn LiveHost.destroy_virtual_display(h: LiveHost, display_id: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.destroy_virtual_display(h.handle, display_id))?
+}
+
+pub fn LiveHost.active_drag_window(h: LiveHost) -> Option<ActiveDragWindow> needs { HostFfi } fails { HostError } {
+    let win = TeleHostWindowInfo {}
+    let title: [u8; 4096] = [0; 4096]
+    let n = count(HostFfi.active_drag_window(h.handle, mut win, mut title))?
+    if n == 0 { return .None }
+    .Some(ActiveDragWindow { window: win, title: decode_c_title(title) })
+}
+
+pub fn LiveHost.park_window(h: LiveHost, window_id: u32, parked: bool, restore_x: i32, restore_y: i32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.park_window(h.handle, window_id, flag(parked), restore_x, restore_y))?
+}
+
+pub fn LiveHost.input_set_capture(h: LiveHost, active: bool, barrier_edge_mask: i32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.input_set_capture(h.handle, flag(active), barrier_edge_mask))?
+}
+
+pub fn LiveHost.input_poll(h: LiveHost, mut out_events: [TeleHostInputEvent]) -> u32 needs { HostFfi } fails { HostError } {
+    count(HostFfi.input_poll(h.handle, mut out_events))?
+}
+
+pub fn LiveHost.input_inject(h: LiveHost, ev: TeleHostInputEvent) needs { HostFfi } fails { HostError } {
+    status(HostFfi.input_inject(h.handle, ev))?
+}
+
+pub fn LiveHost.input_release_all(h: LiveHost) needs { HostFfi } fails { HostError } {
+    status(HostFfi.input_release_all(h.handle))?
+}
+
+pub fn LiveHost.cursor_warp(h: LiveHost, x: i32, y: i32, visible: bool) needs { HostFfi } fails { HostError } {
+    status(HostFfi.cursor_warp(h.handle, x, y, flag(visible)))?
+}
+
+pub fn LiveHost.stream_start_capture(h: LiveHost, target_id: u32, is_window: bool, fps: u32, bitrate_kbps: u32, preferred_codec: u32) -> u32 needs { HostFfi } fails { HostError } {
+    created(HostFfi.stream_start_capture(h.handle, target_id, flag(is_window), fps, bitrate_kbps, preferred_codec))?
+}
+
+pub fn LiveHost.stream_reconfigure(h: LiveHost, stream_id: u32, fps: u32, bitrate_kbps: u32, request_idr: bool) needs { HostFfi } fails { HostError } {
+    status(HostFfi.stream_reconfigure(h.handle, stream_id, fps, bitrate_kbps, flag(request_idr)))?
+}
+
+pub fn LiveHost.stream_poll_encoded(h: LiveHost, stream_id: u32, mut out_data: [u8]) -> Option<EncodedFrame> needs { HostFfi } fails { HostError } {
+    let meta = TeleHostFrameMeta {}
+    let n = count(HostFfi.stream_poll_encoded(h.handle, stream_id, mut meta, mut out_data))?
+    if n == 0 { return .None }
+    .Some(EncodedFrame { meta, bytes_written: n })
+}
+
+pub fn LiveHost.stream_stop_capture(h: LiveHost, stream_id: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.stream_stop_capture(h.handle, stream_id))?
+}
+
+pub fn LiveHost.viewer_open(h: LiveHost, mode: ViewerMode, x: i32, y: i32, width: u32, height: u32, title: str) -> u32 needs { HostFfi } fails { HostError } {
+    created(HostFfi.viewer_open(h.handle, flag(borderless_flag(mode)), flag(fullscreen_flag(mode)), x, y, width, height, title))?
+}
+
+pub fn LiveHost.viewer_present_encoded(h: LiveHost, viewer_id: u32, meta: TeleHostFrameMeta, data: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.viewer_present_encoded(h.handle, viewer_id, meta, data))?
+}
+
+pub fn LiveHost.viewer_present_rgba(h: LiveHost, viewer_id: u32, width: u32, height: u32, rgba: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.viewer_present_rgba(h.handle, viewer_id, width, height, rgba))?
+}
+
+pub fn LiveHost.viewer_set_bounds(h: LiveHost, viewer_id: u32, x: i32, y: i32, width: u32, height: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.viewer_set_bounds(h.handle, viewer_id, x, y, width, height))?
+}
+
+pub fn LiveHost.viewer_close(h: LiveHost, viewer_id: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.viewer_close(h.handle, viewer_id))?
+}
+
+pub fn LiveHost.sensor_read(h: LiveHost) -> TeleHostSensorSample needs { HostFfi } fails { HostError } {
+    let sample = TeleHostSensorSample {}
+    status(HostFfi.sensor_read(h.handle, mut sample))?
+    sample
+}
+
+pub fn LiveHost.audio_ultrasonic_tx(h: LiveHost, mono_48k: [f32]) -> TeleHostAudioStamp needs { HostFfi } fails { HostError } {
+    let stamp = TeleHostAudioStamp {}
+    status(HostFfi.audio_ultrasonic_tx(h.handle, mono_48k, mut stamp))?
+    stamp
+}
+
+pub fn LiveHost.audio_ultrasonic_rx(h: LiveHost, mut out_interleaved_stereo_48k: [f32]) -> AudioRxResult needs { HostFfi } fails { HostError } {
+    let stamp = TeleHostAudioStamp {}
+    let n = count(HostFfi.audio_ultrasonic_rx(h.handle, mut out_interleaved_stereo_48k, std.ffi.CSize.from_u64(out_interleaved_stereo_48k.len() / 2), mut stamp))?
+    AudioRxResult { frames: n, stamp }
+}
+
+pub fn LiveHost.clipboard_read_into(h: LiveHost, mut out_buf: [u8]) -> ClipboardRead needs { HostFfi } fails { HostError } {
+    let meta = TeleHostClipMeta {}
+    let n = count(HostFfi.clipboard_read(h.handle, mut meta, mut out_buf))?
+    ClipboardRead { meta, bytes_written: n }
+}
+
+pub fn LiveHost.clipboard_write(h: LiveHost, format: u32, marker: [u8], data: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.clipboard_write(h.handle, format, marker, data))?
+}
+
+pub fn LiveHost.dnd_active_files_into(h: LiveHost, mut out_paths_nul_sep: [u8]) -> u32 needs { HostFfi } fails { HostError } {
+    count(HostFfi.dnd_active_files(h.handle, mut out_paths_nul_sep))?
+}
+
+pub fn LiveHost.dnd_begin_native_drag_raw(h: LiveHost, x: i32, y: i32, paths_nul_sep: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.dnd_begin_native_drag(h.handle, x, y, paths_nul_sep))?
+}
+
+pub fn LiveHost.ui_update_state_json_bytes(h: LiveHost, json: [u8]) needs { HostFfi } fails { HostError } {
+    status(HostFfi.ui_update_state_json(h.handle, json))?
+}
+
+pub fn LiveHost.ui_show_edge_glow(h: LiveHost, edge_mask: u32, intensity: f32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.ui_show_edge_glow(h.handle, edge_mask, intensity))?
+}
+
+pub fn LiveHost.ui_poll_action(h: LiveHost) -> Option<TeleHostUiAction> needs { HostFfi } fails { HostError } {
+    let action = TeleHostUiAction {}
+    let n = count(HostFfi.ui_poll_action(h.handle, mut action))?
+    if n == 0 { return .None }
+    .Some(action)
+}
+
+pub fn LiveHost.ui_poll_text(h: LiveHost) -> Option<(TeleHostUiAction, str)> needs { HostFfi } fails { HostError } {
+    let meta = TeleHostUiAction {}
+    let buf: [u8; 4096] = [0; 4096]
+    let n = count(HostFfi.ui_poll_text(h.handle, mut meta, mut buf))?
+    if n == 0 { return .None }
+    if n > 4096 { fail HostError.InvalidArg }
+    let text = std.bytes.to_str(buf[..n.to_u64()]) ?? fail HostError.InvalidArg
+    .Some((meta, text))
+}
+
+pub fn LiveHost.ui_pump(h: LiveHost, timeout_ms: u32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.ui_pump(h.handle, timeout_ms))?
+}
+
+pub fn LiveHost.list_displays(h: LiveHost) -> Vec<TeleHostDisplayInfo> needs { HostFfi } fails { HostError } {
+    let cap: u64 = 16
+    loop {
+        let items = Vec.filled<TeleHostDisplayInfo>(cap, TeleHostDisplayInfo {})
+        let n = h.list_displays_into(mut items)?.to_u64()
+        if n < cap || cap >= 1024 {
+            items.truncate(std.num.min(n, cap))
+            return items
+        }
+        cap *= 2
+    }
+}
+
+pub fn LiveHost.clipboard_read(h: LiveHost) -> ClipboardSnapshot needs { HostFfi } fails { HostError } {
+    let data = Vec.filled<u8>(4096, 0)
+    // The clipboard may change between sizing and copying.
+    for _ in 0..4 {
+        let meta = TeleHostClipMeta {}
+        let code = HostFfi.clipboard_read(h.handle, mut meta, mut data)
+        if meta.data_len.to_u64() > data.len() && (code == TELE_HOST_ERR_ARG || code >= 0) {
+            data = Vec.filled<u8>(meta.data_len.to_u64(), 0)
+            continue
+        }
+        data.truncate(count(code)?.to_u64())
+        return ClipboardSnapshot { meta, data }
+    }
+    fail HostError.Busy
+}
+
+pub fn LiveHost.dnd_active_files(h: LiveHost) -> Vec<str> needs { HostFfi } fails { HostError } {
+    let raw = Vec.filled<u8>(16384, 0)
+    let n = h.dnd_active_files_into(mut raw)?
+    decode_nul_paths(raw[..n.to_u64()])
+}
+
+pub fn LiveHost.dnd_begin_native_drag(h: LiveHost, x: i32, y: i32, paths: [str]) needs { HostFfi } fails { HostError } {
+    h.dnd_begin_native_drag_raw(x, y, encode_nul_paths(paths)?)?
+}
+
+pub fn LiveHost.ui_update_state_json(h: LiveHost, json: str) needs { HostFfi } fails { HostError } {
+    h.ui_update_state_json_bytes(json)?
+}

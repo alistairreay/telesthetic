@@ -1,0 +1,170 @@
+namespace tele_net
+
+@derive(Copy)
+pub struct AwayDetectorConfig {
+    pub enter_us: u64 = 5000000,
+    pub exit_us: u64 = 1000000,
+    pub near_dbm: i32 = -87,
+    pub ttl_us: u64 = 3000000,
+}
+
+@derive(Copy)
+pub struct PeerLinkHealth {
+    pub path_mask: u32 = 0,
+    pub rtt_us: u32 = 0,
+    pub jitter_us: u32 = 0,
+    pub loss_ppm: u32 = 0,
+    pub ble_rssi_dbm: i32 = -127,
+    pub quality_score: u8 = 0,
+    pub away_from_desk: bool = false,
+    priv seen_us: u64 = 0,
+    priv changing: bool = false,
+    priv since_us: u64 = 0,
+}
+
+priv fn ble_only(mask: u32) -> bool {
+    (mask & TELE_PATH_BLE) != 0 && (mask & (TELE_PATH_DIRECT_IP | TELE_PATH_RELAY)) == 0
+}
+
+// One point per 2 ms RTT, 1 ms jitter or 0.1% loss.
+pub fn compute_quality_score(path_mask: u32, rtt_us: u32, jitter_us: u32, loss_ppm: u32) -> u8 {
+    if path_mask == 0 { return 0 }
+    let penalty = rtt_us / 2000 + jitter_us / 1000 + loss_ppm / 1000
+    let ceiling: u32 = if ble_only(path_mask) { 70 } else { 100 }
+    if penalty >= ceiling { return 0 }
+    (ceiling - penalty).to_u8()
+}
+
+pub fn should_duplicate_datagram(peer_health: PeerLinkHealth, is_critical_input: bool) -> bool {
+    is_critical_input && (peer_health.loss_ppm > 5000 || peer_health.jitter_us > 15000 ||
+        peer_health.rtt_us > 60000 || ble_only(peer_health.path_mask))
+}
+
+priv fn elapsed(now: u64, start: u64) -> u64 {
+    if now >= start { now - start } else { 0 }
+}
+
+// Only fresh discovery readings refresh proximity. Stats can repeat a cached RSSI.
+pub fn PeerLinkHealth.observe_ble(mut h: PeerLinkHealth, dbm: i32, now: u64) {
+    if dbm > -127 && dbm < 0 && now >= h.seen_us {
+        h.ble_rssi_dbm = dbm
+        h.seen_us = now
+    }
+}
+
+pub fn PeerLinkHealth.detect_away(mut h: PeerLinkHealth, cfg: AwayDetectorConfig, wan: bool, now: u64) {
+    if elapsed(now, h.seen_us) >= cfg.ttl_us { h.ble_rssi_dbm = -127 }
+    let near = h.ble_rssi_dbm > -127 && h.ble_rssi_dbm >= cfg.near_dbm
+    let away = wan && h.path_mask != 0 && (h.path_mask & TELE_PATH_BLE) == 0 && !near
+    if away == h.away_from_desk {
+        h.changing = false
+        return
+    }
+    if !h.changing {
+        h.changing = true
+        h.since_us = now
+    }
+    let delay = if away { cfg.enter_us } else { cfg.exit_us }
+    if elapsed(now, h.since_us) >= delay {
+        h.away_from_desk = away
+        h.changing = false
+    }
+}
+
+@derive(Copy)
+pub struct SeqDedupWindow {
+    priv newest: u32 = 0,
+    priv bits: u64 = 0,
+}
+
+pub fn SeqDedupWindow.new() -> SeqDedupWindow { SeqDedupWindow {} }
+
+@overflow(wrap)
+priv fn distance(a: u32, b: u32) -> u32 { a - b }
+
+// Bit zero marks newest. Exactly half a sequence space is ambiguous and stale.
+pub fn SeqDedupWindow.accept(mut w: SeqDedupWindow, seq: u32) -> bool {
+    let forward = distance(seq, w.newest)
+    if w.bits == 0 || (forward > 0 && forward < 2147483648) {
+        w.bits = if forward >= 64 { 1 } else { (w.bits << forward) | 1 }
+        w.newest = seq
+        return true
+    }
+    let age = distance(w.newest, seq)
+    if age >= 64 { return false }
+    let one: u64 = 1
+    let bit = one << age
+    if (w.bits & bit) != 0 { return false }
+    w.bits = w.bits | bit
+    true
+}
+
+priv struct Link {
+    id: tele_proto.PeerId,
+    health: PeerLinkHealth,
+    window: SeqDedupWindow,
+}
+
+pub struct MultipathController {
+    priv links: Vec<Link>,
+    pub config: AwayDetectorConfig,
+}
+
+pub fn MultipathController.new(config: AwayDetectorConfig) -> MultipathController {
+    MultipathController { links: [], config }
+}
+
+priv fn link_index(mut c: MultipathController, id: tele_proto.PeerId) -> u64 {
+    for i in 0..c.links.len() {
+        if c.links[i].id == id { return i }
+    }
+    c.links.push(Link { id, health: PeerLinkHealth {}, window: SeqDedupWindow.new() })
+    c.links.len() - 1
+}
+
+pub fn MultipathController.forget(mut c: MultipathController, id: tele_proto.PeerId) {
+    c.links.retain(|link| link.id != id)
+}
+
+pub fn MultipathController.accept(mut c: MultipathController, id: tele_proto.PeerId, seq: u32) -> bool {
+    let i = link_index(mut c, id)
+    c.links[i].window.accept(seq)
+}
+
+pub fn MultipathController.observe_ble(mut c: MultipathController, id: tele_proto.PeerId, dbm: i32, now: u64) {
+    let i = link_index(mut c, id)
+    c.links[i].health.observe_ble(dbm, now)
+}
+
+pub fn MultipathController.health(c: MultipathController, id: tele_proto.PeerId) -> Option<PeerLinkHealth> {
+    for link in c.links {
+        if link.id == id { return .Some(link.health) }
+    }
+    .None
+}
+
+pub fn MultipathController.should_duplicate(c: MultipathController, id: tele_proto.PeerId, is_critical_input: bool) -> bool {
+    if c.health(id) is .Some(h) { return should_duplicate_datagram(h, is_critical_input) }
+    false
+}
+
+pub fn MultipathController.is_away_from_desk(c: MultipathController, id: tele_proto.PeerId) -> bool {
+    if c.health(id) is .Some(h) { return h.away_from_desk }
+    false
+}
+
+// The bridge supplies smoothed RTT and EWMA jitter. Its WAN hint distinguishes
+// public direct paths from LAN addresses, which share the same path bit.
+pub fn MultipathController.update(mut c: MultipathController, s: PeerStats, now: u64) -> PeerLinkHealth {
+    let i = link_index(mut c, s.peer_id)
+    let h = c.links[i].health
+    h.path_mask = if s.connected { s.path_mask } else { 0 }
+    h.rtt_us = s.rtt_us
+    h.jitter_us = s.jitter_us
+    h.loss_ppm = s.loss_ppm
+    h.quality_score = compute_quality_score(h.path_mask, h.rtt_us, h.jitter_us, h.loss_ppm)
+    let relay = (h.path_mask & TELE_PATH_RELAY) != 0 && (h.path_mask & TELE_PATH_DIRECT_IP) == 0
+    h.detect_away(c.config, relay || s.away_from_desk, now)
+    c.links[i].health = h
+    h
+}

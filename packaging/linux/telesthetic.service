@@ -1,0 +1,23 @@
+[Unit]
+Description=Telesthetic desktop sharing agent
+After=graphical-session.target dbus.service bluetooth.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/telesthetic daemon
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillMode=mixed
+Nice=-5
+UMask=0077
+# Intentionally omit PrivateTmp, ProtectSystem, MemoryDenyWriteExecute and
+# RestrictRealtime to preserve user-session access to X11 sockets, evdev/uinput,
+# Wayland, PipeWire, D-Bus, Mesa, Bluetooth and file drag-and-drop.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=graphical-session.target

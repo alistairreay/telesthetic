@@ -1,0 +1,449 @@
+namespace tele_proto
+
+priv fn sample_id() -> PeerId {
+    let p = PeerId.zero()
+    for i in 0..32 { p.bytes[i] = i.to_u8() }
+    p
+}
+
+test "peer identity and ordering" {
+    let p = sample_id()
+    let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    assert p.to_hex() == hex
+    assert "$p" == hex
+    assert PeerId.from_hex(hex)? == p
+    assert PeerId.from_bytes(p.bytes) == p
+    assert PeerId.from_slice(p.bytes)? == p
+    assert p.short_hex() == "00010203"
+    assert p.display() == "0001-0203"
+    assert PeerId.zero() < p
+    assert p.cmp(p) is .Equal
+    assert p.cmp(PeerId.zero()) is .Greater
+    assert try {
+        let _ = PeerId.from_slice(b"x")?
+        false
+    } catch {
+        ProtoError.LengthMismatch { actual, .. } => actual == 1,
+        e => fail e,
+    }
+    for bad in ["ab", "z00102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"] {
+        assert try {
+            let _ = PeerId.from_hex(bad)?
+            false
+        } catch {
+            ProtoError.InvalidHex => true,
+            e => fail e,
+        }
+    }
+}
+
+test "SAS known digest prefix and independent ordering" {
+    let a = PeerId.zero()
+    let b = sample_id()
+    assert derive_sas_code(a, b, 1, 257) == 740657
+    assert derive_sas_code(b, a, 1, 257) == 740657
+    assert derive_sas_code(a, b, 257, 1) == 740657
+    assert derive_sas_code(b, a, 257, 1) == 740657
+    assert derive_sas_code(b, b, std.u64.MAX, 0) < 1000000
+    assert format_sas_code(0) == "000000"
+    assert format_sas_code(4219) == "004219"
+    assert format_sas_code_grouped(4219) == "004 219"
+    assert format_sas_code_grouped(999999) == "999 999"
+}
+
+priv fn blob() -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    bytes.push_bytes(b"abc")
+    bytes
+}
+
+priv fn displays_sample() -> Vec<DisplayDesc> {
+    let v = Vec.new<DisplayDesc>()
+    for i in 0..2 {
+        v.push(DisplayDesc {
+            id: i.to_u32(), x: -800, y: 11, width: 800, height: 600,
+            scale_milli: 1500, refresh_mhz: 59940, is_virtual: i == 1,
+        })
+    }
+    v
+}
+
+priv fn entries_sample() -> Vec<FileEntryMeta> {
+    let v = Vec.new<FileEntryMeta>()
+    v.push(FileEntryMeta {
+        rel_path: "dir", size: 0, is_dir: true, mode: 493, sha256: [0; 32],
+    })
+    v.push(FileEntryMeta {
+        rel_path: "dir/é", size: std.u64.MAX, is_dir: false, mode: 420, sha256: sample_id().bytes,
+    })
+    v
+}
+
+priv fn datagram_samples() -> Vec<DatagramPayload> {
+    let v = Vec.new<DatagramPayload>()
+    v.push(DatagramPayload.PointerMotion {
+        dx: std.i32.MIN,
+        dy: std.i32.MAX,
+        seq_dup: 255,
+    })
+    v.push(DatagramPayload.PointerAbs {
+        x: std.i32.MIN,
+        y: std.i32.MAX,
+        display_id: std.u32.MAX,
+    })
+    v.push(DatagramPayload.MouseButton {
+        button: std.u16.MAX,
+        pressed: true,
+    })
+    v.push(DatagramPayload.Scroll {
+        dx_256: std.i32.MIN,
+        dy_256: std.i32.MAX,
+        smooth: true,
+    })
+    v.push(DatagramPayload.Key {
+        scancode: 42,
+        pressed: true,
+        modifiers: std.u32.MAX,
+    })
+    v.push(DatagramPayload.TrackpadGesture {
+        kind: 255,
+        phase: 255,
+        dx: std.i32.MIN,
+        dy: std.i32.MAX,
+        scale_milli: std.i32.MIN,
+        rotation_milli: std.i32.MAX,
+    })
+    v.push(DatagramPayload.VideoSlice {
+        stream_id: 42,
+        frame_id: std.u32.MAX,
+        slice_idx: 1,
+        slice_count: 2,
+        codec: 255,
+        flags: 255,
+        pts_us: std.u64.MAX,
+        payload: blob(),
+    })
+    v.push(DatagramPayload.VideoFeedback {
+        stream_id: 42,
+        last_frame_id: std.u32.MAX,
+        loss_ppm: std.u32.MAX,
+        jitter_us: std.u32.MAX,
+        arrival_delta_us: std.i32.MIN,
+        nack_mask: std.u32.MAX,
+        want_idr: true,
+    })
+    v.push(DatagramPayload.UltrasonicPing {
+        round_id: 42,
+        phase: 255,
+        t_self_echo_us: std.u64.MAX,
+        t_peer_rx_us: std.u64.MAX,
+        azimuth_mdeg: std.i32.MIN,
+        snr_db_x10: std.i32.MAX,
+    })
+    v.push(DatagramPayload.Heartbeat {
+        tx_us: std.u64.MAX,
+        echo_us: std.u64.MAX,
+        ble_rssi_dbm: std.i32.MIN,
+        path_mask: 255,
+    })
+    v
+}
+
+priv fn datagram_error(buf: [u8]) -> Option<ProtoError> {
+    try {
+        let _ = decode_datagram(buf)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn control_samples() -> Vec<ControlMsg> {
+    let v = Vec.new<ControlMsg>()
+    v.push(ControlMsg.Hello {
+        proto_ver: 1,
+        caps: std.u32.MAX,
+        name: "Héllo 🌳",
+        os_kind: 255,
+        arch_kind: 255,
+        nonce: std.u64.MAX,
+    })
+    v.push(ControlMsg.PairRequest {
+        device_name: "Héllo 🌳",
+        nonce: std.u64.MAX,
+    })
+    v.push(ControlMsg.PairConfirm {
+        sas_code: 999999,
+        accepted: true,
+    })
+    v.push(ControlMsg.LayoutAnnounce {
+        gen: std.u64.MAX,
+        auto_position: true,
+        displays: displays_sample(),
+    })
+    v.push(ControlMsg.KvmEnter {
+        edge: 3,
+        pos_norm_u16: std.u16.MAX,
+        active_drag_window: std.u32.MAX,
+        active_drag_files: true,
+    })
+    v.push(ControlMsg.KvmLeave {
+        reason: 255,
+    })
+    v.push(ControlMsg.WindowTeleportStart {
+        session_id: 42,
+        window_id: std.u32.MAX,
+        width: std.u32.MAX,
+        height: std.u32.MAX,
+        scale_milli: std.u32.MAX,
+        title: "Héllo 🌳",
+    })
+    v.push(ControlMsg.WindowTeleportBounds {
+        session_id: 42,
+        x: std.i32.MAX,
+        y: std.i32.MIN,
+        width: std.u32.MAX,
+        height: std.u32.MAX,
+    })
+    v.push(ControlMsg.WindowTeleportEnd {
+        session_id: 42,
+        restore: true,
+    })
+    v.push(ControlMsg.RemoteDisplayReq {
+        session_id: 42,
+        display_id: std.u32.MAX,
+        virtual_w: std.u32.MAX,
+        virtual_h: std.u32.MAX,
+        scale_milli: std.u32.MAX,
+        fps: std.u16.MAX,
+    })
+    v.push(ControlMsg.RemoteDisplayStop {
+        session_id: 42,
+    })
+    v.push(ControlMsg.ClipboardEnvelope {
+        lamport: std.u64.MAX,
+        seq: std.u64.MAX,
+        format: 255,
+        sha256: sample_id().bytes,
+        payload: blob(),
+    })
+    v.push(ControlMsg.ClipboardAck {
+        seq: std.u64.MAX,
+        applied: true,
+    })
+    v.push(ControlMsg.FileDragOffer {
+        transfer_id: std.u64.MAX,
+        entries: entries_sample(),
+    })
+    v.push(ControlMsg.FileDragChunk {
+        transfer_id: std.u64.MAX,
+        file_idx: std.u32.MAX,
+        offset: std.u64.MAX,
+        data: blob(),
+    })
+    v.push(ControlMsg.FileDragComplete {
+        transfer_id: std.u64.MAX,
+        ok: true,
+    })
+    v
+}
+
+priv fn control_error(buf: [u8]) -> Option<ProtoError> {
+    try {
+        let _ = decode_control(buf)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "all datagrams including every short prefix" {
+    let kind: u8 = 1
+    for payload in move datagram_samples() {
+        let msg = Datagram.new(std.u32.MAX, std.u64.MAX, move payload)
+        let buf = encode_datagram(msg)?
+        assert buf[1] == kind
+        assert decode_datagram(buf)? == msg
+        for i in 0..buf.len() {
+            assert datagram_error(buf[..i]) == .Some(ProtoError.Truncated)
+        }
+        buf.push(0)
+        assert datagram_error(buf) == .Some(ProtoError.TrailingBytes { count: 1 })
+        kind += 1
+    }
+    assert kind == 11
+}
+
+test "all controls including every short frame and body" {
+    let kind: u8 = 1
+    for msg in control_samples() {
+        let buf = encode_control(msg)?
+        assert buf[4] == kind
+        assert decode_control(buf)? == msg
+        for i in 0..buf.len() {
+            assert control_error(buf[..i]) == .Some(ProtoError.Truncated)
+            assert try_decode_control_prefix(buf[..i])? is .None
+            if i >= 5 {
+                buf.put_u32_be(0, (i - 4).to_u32())
+                assert control_error(buf[..i]) is .Some(_)
+                buf.put_u32_be(0, (buf.len() - 4).to_u32())
+            }
+        }
+        buf.push(0)
+        assert control_error(buf) == .Some(ProtoError.TrailingBytes { count: 1 })
+        buf.put_u32_be(0, (buf.len() - 4).to_u32())
+        assert control_error(buf) == .Some(ProtoError.TrailingBytes { count: 1 })
+        kind += 1
+    }
+    assert kind == 17
+}
+
+test "concatenated control stream" {
+    let msgs = control_samples()
+    let buf = Vec.new<u8>()
+    for msg in msgs { encode_control_into(msg, mut buf)? }
+    let at: u64 = 0
+    for msg in msgs {
+        if try_decode_control_prefix(buf[at..])? is .Some(pair) {
+            assert pair.0 == msg
+            at += pair.1
+        } else { assert false }
+    }
+    assert at == buf.len()
+}
+
+test "datagram header and malformed fields" {
+    let msg = Datagram.new(0x01020304, 0x05060708090a0b0c, .MouseButton { button: 258, pressed: true })
+    let buf = encode_datagram(msg)?
+    assert std.enc.hex_str(buf) == "01030102030405060708090a0b0c010201"
+    buf[16] = 2
+    assert datagram_error(buf) == .Some(ProtoError.InvalidBool { value: 2 })
+    buf[1] = 11
+    assert datagram_error(buf) == .Some(ProtoError.UnknownDatagramKind { kind: 11 })
+    buf[0] = 0
+    assert datagram_error(buf) == .Some(ProtoError.UnsupportedVersion { got: 0 })
+}
+
+priv fn video(idx: u16, count: u16, move payload: Vec<u8>) -> Datagram {
+    Datagram.new(0, 1, .VideoSlice {
+        stream_id: 2, frame_id: 3, slice_idx: idx, slice_count: count,
+        codec: CODEC_H264, flags: 0, pts_us: 4, payload,
+    })
+}
+
+test "video bounds and rollback" {
+    let buf = encode_datagram(video(0, 1, blob()))?
+    assert std.bytes.load_u32_be(buf, 36) == 3
+    buf[25] = 0
+    assert datagram_error(buf) == .Some(ProtoError.InvalidField { code: DATAGRAM_VIDEO_SLICE })
+    buf[25] = 1
+    buf[23] = 1
+    assert datagram_error(buf) == .Some(ProtoError.InvalidField { code: DATAGRAM_VIDEO_SLICE })
+    buf[23] = 0
+    buf.put_u32_be(36, 65536)
+    assert datagram_error(buf) == .Some(ProtoError.FrameTooLarge { len: 65536, max: 65535 })
+    let bytes = Vec.new<u8>()
+    for _ in 0..65535 { bytes.push(42) }
+    let max_msg = video(0, 1, bytes.clone())
+    assert decode_datagram(encode_datagram(max_msg)?)? == max_msg
+    bytes.push(0)
+    let out = blob()
+    for bad in [video(0, 0, blob()), video(1, 1, blob()), video(0, 1, move bytes)] {
+        let error: Option<ProtoError> = try {
+            encode_datagram_into(bad, mut out)?
+            .None
+        } catch { e => .Some(e) }
+        assert error is .Some(_)
+        assert out == blob()
+    }
+}
+
+test "control frame bounds and field constraints" {
+    let buf = encode_control(.PairConfirm { sas_code: 999999, accepted: false })?
+    assert std.enc.hex_str(buf) == "0000000603000f423f00"
+    buf[9] = 255
+    assert control_error(buf) == .Some(ProtoError.InvalidBool { value: 255 })
+    buf.put_u32_be(5, 1000000)
+    assert control_error(buf) == .Some(ProtoError.InvalidField { code: CONTROL_PAIR_CONFIRM })
+    buf[4] = CONTROL_KVM_ENTER
+    buf[5] = 4
+    assert control_error(buf) == .Some(ProtoError.InvalidField { code: CONTROL_KVM_ENTER })
+    buf[4] = 0
+    assert control_error(buf) == .Some(ProtoError.UnknownControlKind { kind: 0 })
+    buf.put_u32_be(0, 0)
+    assert control_error(buf) == .Some(ProtoError.InvalidField { code: 0 })
+    buf.put_u32_be(0, 16777216)
+    assert try_decode_control_prefix(buf)? is .None
+    buf.put_u32_be(0, 16777217)
+    assert control_error(buf) == .Some(ProtoError.FrameTooLarge { len: 16777217, max: MAX_CONTROL_FRAME_LEN })
+    let out = blob()
+    let error: Option<ProtoError> = try {
+        encode_control_into(.PairConfirm { sas_code: 1000000, accepted: true }, mut out)?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(ProtoError.InvalidField { code: CONTROL_PAIR_CONFIRM })
+    assert out == blob()
+}
+
+test "string lengths count bytes and reject malformed UTF-8" {
+    let buf = encode_control(.PairRequest { device_name: "é", nonce: 1 })?
+    assert buf[5] == 0 && buf[6] == 2
+    buf[7] = 255
+    assert control_error(buf) == .Some(ProtoError.InvalidUtf8 { at: 3 })
+    buf[5] = 16
+    assert control_error(buf) == .Some(ProtoError.FrameTooLarge { len: 4098, max: 4096 })
+}
+
+test "hostile counts rejected before allocation" {
+    let msgs = control_samples()
+    let layout = encode_control(msgs[3])?
+    layout[15] = 64
+    assert control_error(layout) == .Some(ProtoError.Truncated)
+    layout[15] = 65
+    assert control_error(layout) == .Some(ProtoError.FrameTooLarge { len: 65, max: 64 })
+    let offer = encode_control(msgs[13])?
+    offer[13] = 16
+    offer[14] = 0
+    assert control_error(offer) == .Some(ProtoError.Truncated)
+    offer[14] = 1
+    assert control_error(offer) == .Some(ProtoError.FrameTooLarge { len: 4097, max: 4096 })
+    let chunk = encode_control(msgs[14])?
+    chunk.put_u32_be(25, std.u32.MAX)
+    assert control_error(chunk) == .Some(ProtoError.FrameTooLarge { len: 4294967295, max: MAX_CONTROL_FRAME_LEN })
+    chunk.put_u32_be(25, MAX_CONTROL_FRAME_LEN.to_u32())
+    assert control_error(chunk) == .Some(ProtoError.Truncated)
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 32
+}
+
+test "random bytes and valid framing with random bodies" (seed: u64) {
+    let state = seed
+    let accepted: u64 = 0
+    // Length 6 always produces a complete KvmLeave with a random reason.
+    for i in 0..128 {
+        let buf = Vec.new<u8>()
+        for _ in 0..i {
+            buf.push((next_random(mut state) % 256).to_u8())
+        }
+        let _ = datagram_error(buf)
+        let _ = control_error(buf)
+        if buf.len() >= 5 {
+            buf[0] = PROTO_VERSION
+            buf[1] = (i % 10 + 1).to_u8()
+            if datagram_error(buf) is .None {
+                assert encode_datagram(decode_datagram(buf)?)? == buf
+            }
+            buf.put_u32_be(0, (buf.len() - 4).to_u32())
+            buf[4] = ((i - 1) % 16 + 1).to_u8()
+            if control_error(buf) is .None {
+                accepted += 1
+                assert encode_control(decode_control(buf)?)? == buf
+            }
+        }
+    }
+    assert accepted >= 1
+}

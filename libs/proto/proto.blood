@@ -1,0 +1,252 @@
+namespace tele_proto
+
+pub fn version() -> u32 { 1 }
+
+pub const PROTO_VERSION: u8 = 1
+pub const ALPN: str = "telesthetic/1"
+pub const DATAGRAM_HEADER_LEN: u64 = 14
+pub const MAX_DATAGRAM_PAYLOAD: u64 = 65535
+pub const MAX_CONTROL_FRAME_LEN: u64 = 16777216
+pub const MAX_STR_LEN: u64 = 4096
+pub const MAX_DISPLAYS: u64 = 64
+pub const MAX_FILE_ENTRIES: u64 = 4096
+
+pub const DATAGRAM_POINTER_MOTION: u8 = 1
+pub const DATAGRAM_POINTER_ABS: u8 = 2
+pub const DATAGRAM_MOUSE_BUTTON: u8 = 3
+pub const DATAGRAM_SCROLL: u8 = 4
+pub const DATAGRAM_KEY: u8 = 5
+pub const DATAGRAM_TRACKPAD_GESTURE: u8 = 6
+pub const DATAGRAM_VIDEO_SLICE: u8 = 7
+pub const DATAGRAM_VIDEO_FEEDBACK: u8 = 8
+pub const DATAGRAM_ULTRASONIC_PING: u8 = 9
+pub const DATAGRAM_HEARTBEAT: u8 = 10
+
+pub const CONTROL_HELLO: u8 = 1
+pub const CONTROL_PAIR_REQUEST: u8 = 2
+pub const CONTROL_PAIR_CONFIRM: u8 = 3
+pub const CONTROL_LAYOUT_ANNOUNCE: u8 = 4
+pub const CONTROL_KVM_ENTER: u8 = 5
+pub const CONTROL_KVM_LEAVE: u8 = 6
+pub const CONTROL_WINDOW_TELEPORT_START: u8 = 7
+pub const CONTROL_WINDOW_TELEPORT_BOUNDS: u8 = 8
+pub const CONTROL_WINDOW_TELEPORT_END: u8 = 9
+pub const CONTROL_REMOTE_DISPLAY_REQ: u8 = 10
+pub const CONTROL_REMOTE_DISPLAY_STOP: u8 = 11
+pub const CONTROL_CLIPBOARD_ENVELOPE: u8 = 12
+pub const CONTROL_CLIPBOARD_ACK: u8 = 13
+pub const CONTROL_FILE_DRAG_OFFER: u8 = 14
+pub const CONTROL_FILE_DRAG_CHUNK: u8 = 15
+pub const CONTROL_FILE_DRAG_COMPLETE: u8 = 16
+
+pub const EDGE_LEFT: u8 = 0
+pub const EDGE_RIGHT: u8 = 1
+pub const EDGE_TOP: u8 = 2
+pub const EDGE_BOTTOM: u8 = 3
+
+pub const OS_UNKNOWN: u8 = 0
+pub const OS_MACOS: u8 = 1
+pub const OS_LINUX: u8 = 2
+
+pub const ARCH_UNKNOWN: u8 = 0
+pub const ARCH_AARCH64: u8 = 1
+pub const ARCH_AMD64: u8 = 2
+pub const ARCH_ARMV7: u8 = 3
+
+pub const CODEC_RAW: u8 = 0
+pub const CODEC_H264: u8 = 1
+pub const CODEC_HEVC: u8 = 2
+pub const CODEC_AV1: u8 = 3
+
+pub const CLIPBOARD_TEXT: u8 = 0
+pub const CLIPBOARD_HTML: u8 = 1
+pub const CLIPBOARD_PNG: u8 = 2
+pub const CLIPBOARD_RTF: u8 = 3
+
+pub const GESTURE_SWIPE: u8 = 0
+pub const GESTURE_PINCH: u8 = 1
+pub const GESTURE_ROTATE: u8 = 2
+
+pub const PHASE_BEGIN: u8 = 0
+pub const PHASE_UPDATE: u8 = 1
+pub const PHASE_END: u8 = 2
+pub const PHASE_CANCEL: u8 = 3
+
+pub const PATH_DIRECT: u8 = 1
+pub const PATH_RELAY: u8 = 2
+pub const PATH_BLE: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub enum ProtoError {
+    Truncated,
+    TrailingBytes { count: u64 },
+    UnsupportedVersion { got: u8 },
+    UnknownDatagramKind { kind: u8 },
+    UnknownControlKind { kind: u8 },
+    InvalidBool { value: u8 },
+    InvalidUtf8 { at: u64 },
+    FrameTooLarge { len: u64, max: u64 },
+    InvalidField { code: u8 },
+    LengthMismatch { declared: u64, actual: u64 },
+    InvalidHex,
+}
+
+@derive(Copy, Eq)
+pub struct PeerId {
+    pub bytes: [u8; 32]
+}
+
+pub fn PeerId.from_bytes(bytes: [u8; 32]) -> PeerId { PeerId { bytes } }
+
+pub fn PeerId.zero() -> PeerId { PeerId { bytes: [0; 32] } }
+
+pub fn PeerId.from_slice(slice: [u8]) -> PeerId fails { ProtoError } {
+    if slice.len() != 32 {
+        fail ProtoError.LengthMismatch { declared: 32, actual: slice.len() }
+    }
+    let p = PeerId.zero()
+    for i in 0..32 { p.bytes[i] = slice[i] }
+    p
+}
+
+pub fn PeerId.from_hex(s: str) -> PeerId fails { ProtoError } {
+    if s.len() != 64 { fail ProtoError.InvalidHex }
+    let bytes = try { std.text.from_hex(s)? } catch {
+        std.Malformed { .. } => fail ProtoError.InvalidHex,
+    }
+    PeerId.from_slice(bytes)?
+}
+
+pub fn PeerId.to_hex(p: PeerId) -> str { std.enc.hex_str(p.bytes) }
+pub fn PeerId.short_hex(p: PeerId) -> str { std.enc.hex_str(p.bytes[..4]) }
+
+pub fn PeerId.display(p: PeerId) -> str {
+    "${std.enc.hex_str(p.bytes[..2])}-${std.enc.hex_str(p.bytes[2..4])}"
+}
+
+pub fn PeerId.cmp(a: PeerId, b: PeerId) -> std.Ordering {
+    std.bytes.cmp(a.bytes, b.bytes)
+}
+
+impl std.Ord for PeerId {
+    fn cmp(a: PeerId, b: PeerId) -> std.Ordering { PeerId.cmp(a, b) }
+    fn unordered(_v: PeerId) -> bool { false }
+}
+
+impl std.Show for PeerId {
+    fn show(x: PeerId, mut s: str) { s.push(x.to_hex()) }
+}
+
+/// Sort each pair independently. Reduce the first big-endian digest word to six digits.
+pub fn derive_sas_code(a: PeerId, b: PeerId, nonce_a: u64, nonce_b: u64) -> u32 {
+    let h = std.crypto.Sha256.new()
+    h.update("telesthetic-sas-v1")
+    if a < b {
+        h.update(a.bytes)
+        h.update(b.bytes)
+    } else {
+        h.update(b.bytes)
+        h.update(a.bytes)
+    }
+    let nonces = Vec.with_capacity<u8>(16)
+    nonces.push_u64_be(std.num.min(nonce_a, nonce_b))
+    nonces.push_u64_be(std.num.max(nonce_a, nonce_b))
+    h.update(nonces)
+    let digest = h.finish()
+    std.bytes.load_u32_be(digest, 0) % 1000000
+}
+
+priv fn triple(n: u32) -> str {
+    "${n / 100}${n / 10 % 10}${n % 10}"
+}
+
+pub fn format_sas_code(code: u32) -> str {
+    "${triple(code / 1000 % 1000)}${triple(code % 1000)}"
+}
+
+pub fn format_sas_code_grouped(code: u32) -> str {
+    "${triple(code / 1000 % 1000)} ${triple(code % 1000)}"
+}
+
+priv fn check_len(len: u64, max: u64) fails { ProtoError } {
+    if len > max { fail ProtoError.FrameTooLarge { len, max } }
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { ProtoError } {
+    if r.u8() is .Some(v) { return v }
+    fail ProtoError.Truncated
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { ProtoError } {
+    if r.u16_be() is .Some(v) { return v }
+    fail ProtoError.Truncated
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { ProtoError } {
+    if r.u32_be() is .Some(v) { return v }
+    fail ProtoError.Truncated
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { ProtoError } {
+    if r.u64_be() is .Some(v) { return v }
+    fail ProtoError.Truncated
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { ProtoError } {
+    read_u32(mut r)?.cast_signed()
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { ProtoError } {
+    let value = read_u8(mut r)?
+    if value > 1 { fail ProtoError.InvalidBool { value } }
+    value == 1
+}
+
+priv fn read_bytes32(mut r: std.bytes.Reader) -> [u8; 32] fails { ProtoError } {
+    if r.take(32) is .Some(bytes) { return PeerId.from_slice(bytes)?.bytes }
+    fail ProtoError.Truncated
+}
+
+priv fn read_str(mut r: std.bytes.Reader) -> str fails { ProtoError } {
+    let len = read_u16(mut r)?.to_u64()
+    check_len(len, MAX_STR_LEN)?
+    let start = r.pos()
+    if r.take(len) is .Some(bytes) {
+        return try { std.bytes.to_str(bytes)? } catch {
+            std.Malformed { at } => fail ProtoError.InvalidUtf8 { at: start + at },
+        }
+    }
+    fail ProtoError.Truncated
+}
+
+priv fn push_bool(mut out: Vec<u8>, value: bool) {
+    out.push(if value { 1 } else { 0 })
+}
+
+priv fn push_i32_be(mut out: Vec<u8>, value: i32) {
+    out.push_u32_be(value.cast_unsigned())
+}
+
+priv fn push_str(mut out: Vec<u8>, s: str) fails { ProtoError } {
+    check_len(s.len(), MAX_STR_LEN)?
+    out.push_u16_be(s.len().to_u16())
+    out.push_bytes(s)
+}
+
+// Blobs use u32 lengths, including video, so surplus bytes are detectable.
+priv fn push_blob(mut out: Vec<u8>, bytes: [u8], max: u64) fails { ProtoError } {
+    check_len(bytes.len(), max)?
+    out.push_u32_be(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn read_blob(mut r: std.bytes.Reader, max: u64) -> Vec<u8> fails { ProtoError } {
+    let len = read_u32(mut r)?.to_u64()
+    check_len(len, max)?
+    if r.take(len) is .Some(bytes) {
+        let out = Vec.with_capacity<u8>(len)
+        out.push_bytes(bytes)
+        return out
+    }
+    fail ProtoError.Truncated
+}

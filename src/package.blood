@@ -1,0 +1,13 @@
+Package {
+    name: "tele_core"
+    caps: [.Clock, .Random, .Scheduler, .Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "tele_proto" }
+        Dep { name: "tele_layout" }
+        Dep { name: "tele_spatial" }
+        Dep { name: "tele_stream" }
+        Dep { name: "tele_share" }
+        Dep { name: "tele_net", caps: [.Clock, .Random, .Scheduler, .Fs], allow_ffi: true }
+        Dep { name: "tele_host", caps: [.Clock, .Fs, .Env, .Scheduler], allow_ffi: true }
+    ]
+}

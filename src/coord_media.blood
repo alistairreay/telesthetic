@@ -1,0 +1,507 @@
+namespace tele_core
+
+priv struct MediaSession {
+    id: tele_proto.PeerId, sid: u32, window: bool, sending: bool, bounds: tele_stream.Rect,
+    sender: tele_stream.MediaSender, jitter: tele_stream.JitterBuffer,
+    classifier: tele_stream.ContentClassifier = tele_stream.ContentClassifier.new(),
+    bwe: tele_stream.TrendlineBwe = tele_stream.TrendlineBwe.new(8000, 5000),
+    actuator: tele_stream.EncoderActuator = tele_stream.EncoderActuator.new(),
+    encoder: tele_stream.TileEncoder = tele_stream.TileEncoder.new(),
+    decoder: tele_stream.TileDecoder = tele_stream.TileDecoder.new(),
+    metrics: tele_stream.ContentMetrics = tele_stream.ContentMetrics {},
+    frame: u32 = 0, force: bool = true, feedback_us: u64 = 0, arrival: u64 = 0,
+    last_sent: u64 = 0, remote_clock: u64 = 0
+}
+
+pub fn Coordinator.find_stream(c: Coordinator, sid: u32) -> Option<u64> {
+    for i in 0..c.streams.len() {
+        if c.streams[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Coordinator.add_stream(mut c: Coordinator, id: tele_proto.PeerId, sid: u32,
+    window: bool, sending: bool, bounds: tele_stream.Rect) -> bool {
+    if c.find_stream(sid).is_some() || c.streams.len() >= 16 || bounds.width == 0 || bounds.height == 0 ||
+        bounds.width > 8192 || bounds.height > 8192 { return false }
+    c.streams.push(MediaSession { id, sid, window, sending, bounds, force: sending,
+        sender: tele_stream.MediaSender.new(sid, 2048), jitter: tele_stream.JitterBuffer.new(sid) })
+    c.dirty = true
+    true
+}
+
+pub fn Coordinator.next_id(mut c: Coordinator) -> u32 {
+    c.serial += 1
+    while c.find_stream(c.serial).is_some() { c.serial += 1 }
+    c.serial
+}
+
+pub fn Coordinator.start_window(mut c: Coordinator, id: tele_proto.PeerId, edge: tele_layout.Edge, now: u64) -> u32 {
+    let .Some(peer) = c.trust.lookup(id) else { return 0 }
+    if !peer.allow_video { return 0 }
+    let .Some(drag) = c.drag else { return 0 }
+    let w = drag.window
+    let title = drag.title.clone()
+    let side: tele_stream.EdgeSide = match edge {
+        .Left => .Left, .Right => .Right, .Top => .Top, .Bottom => .Bottom,
+    }
+    let orig = tele_stream.Rect { x: w.x, y: w.y, width: w.width, height: w.height }
+    let proxy = tele_stream.Rect { x: 0, y: 0, width: w.width, height: w.height }
+    if c.teleport.approach(w.window_id.to_u64(), peer_num_id(id), side, orig, now).is_err() { return 0 }
+    let sid = c.next_id()
+    if c.teleport.cross(sid.to_u64(), proxy, now).is_err() {
+        c.teleport.cancel()
+        return 0
+    }
+    if !c.add_stream(id, sid, true, true, proxy) {
+        let _ = c.teleport.restore()
+        return 0
+    }
+    c.control(id, .WindowTeleportStart { session_id: sid, window_id: w.window_id,
+        width: w.width, height: w.height, scale_milli: 1000, title })
+    c.host_ops.push(.ParkWindow { window: w.window_id, parked: true, x: w.x, y: w.y })
+    c.host_ops.push(.StartCapture { sid, target: w.window_id, is_window: true, fps: 60 })
+    w.window_id
+}
+
+pub fn Coordinator.remap(c: Coordinator, id: tele_proto.PeerId, e: tele_host.TeleHostInputEvent) -> tele_host.TeleHostInputEvent {
+    if e.kind == tele_host.TELE_IN_POINTER_ABS {
+        if c.teleport.state() is .Teleporting { remote_peer, original_bounds, remote_bounds, .. } {
+            if peer_num_id(id) == remote_peer {
+                let p = tele_stream.Point2i { x: e.x, y: e.y }
+                if tele_stream.remap_proxy_point(remote_bounds, original_bounds, p) is .Ok(mapped) {
+                    return tele_host.TeleHostInputEvent { x: mapped.x, y: mapped.y, ..e }
+                }
+            }
+        }
+    }
+    e
+}
+
+priv fn Coordinator.unpark(mut c: Coordinator, actions: Vec<tele_stream.TeleportAction>) {
+    for a in actions {
+        if a is .Unpark { window, bounds } {
+            c.host_ops.push(.ParkWindow { window: window.to_u32(), parked: false, x: bounds.x, y: bounds.y })
+        }
+    }
+}
+
+pub fn Coordinator.stop(mut c: Coordinator, sid: u32, now: u64, notify: bool) {
+    let .Some(i) = c.find_stream(sid) else { return }
+    let id = c.streams[i].id
+    if c.streams[i].window {
+        if c.streams[i].sending {
+            let actions = c.teleport.restore()
+            c.unpark(actions)
+        }
+        if notify { c.control(id, .WindowTeleportEnd { session_id: sid, restore: true }) }
+    } else {
+        let _ = c.away.teardown(sid.to_u64(), now)
+        if notify { c.control(id, .RemoteDisplayStop { session_id: sid }) }
+    }
+    c.host_ops.push(.Stop(sid))
+    if c.streams[i].sending && c.owner == .Local { c.host_ops.push(.ReleaseAllInput) }
+    c.streams.retain(|s| s.sid != sid)
+    c.dirty = true
+}
+
+pub fn Coordinator.stop_peer(mut c: Coordinator, id: tele_proto.PeerId, now: u64) {
+    let ids = Vec.new<u32>()
+    for s in c.streams { if s.id == id { ids.push(s.sid) } }
+    for sid in ids { c.stop(sid, now, false) }
+    let _ = c.away.disconnect(peer_num_id(id), now)
+    if c.ranging is .Some(r) { if r.id == id { c.ranging = .None } }
+}
+
+pub fn Coordinator.return_window(mut c: Coordinator, now: u64) {
+    if c.teleport.state() is .Teleporting { session_id, .. } { c.stop(session_id.to_u32(), now, true) }
+}
+
+pub fn Coordinator.keep_alive(mut c: Coordinator, id: tele_proto.PeerId, now: u64) {
+    for s in c.streams {
+        if s.window && s.sending && s.id == id { c.teleport.heartbeat(s.sid.to_u64(), now) }
+    }
+}
+
+pub fn Coordinator.open_away_display(mut c: Coordinator, id: tele_proto.PeerId, width: u32,
+    height: u32, fullscreen: bool, display_id: u32 = 0) -> bool {
+    let .Some(p) = c.trust.lookup(id) else { return false }
+    if !c.config.away_displays_enabled || !p.allow_video { return false }
+    let title = p.name.clone()
+    let sid = c.next_id()
+    let bounds = tele_stream.Rect { x: 0, y: 0, width, height }
+    if !c.add_stream(id, sid, false, false, bounds) { return false }
+    let _ = c.away.set_away_from_desk(true, 0)
+    let mode: tele_stream.DisplayMode = if display_id == 0 { .VirtualHiDpi } else { .Physical }
+    let viewport = tele_stream.DisplayGeometry { width, height, scale_percent: 200 }
+    if c.away.subscribe(sid.to_u64(), peer_num_id(id), mode, viewport).is_err() {
+        c.stop(sid, 0, false)
+        return false
+    }
+    c.control(id, .RemoteDisplayReq { session_id: sid, display_id, virtual_w: width, virtual_h: height,
+        scale_milli: 2000, fps: 60 })
+    c.host_ops.push(.OpenViewer { sid, mode: if fullscreen { .FullscreenSpace } else { .Windowed }, bounds, title })
+    true
+}
+
+pub fn Coordinator.close_away_display(mut c: Coordinator, id: tele_proto.PeerId, now: u64) {
+    let ids = Vec.new<u32>()
+    for s in c.streams { if s.id == id && !s.window && !s.sending { ids.push(s.sid) } }
+    for sid in ids { c.stop(sid, now, true) }
+}
+
+priv fn Coordinator.owns(c: Coordinator, id: tele_proto.PeerId, sid: u32, window: bool) -> bool {
+    let .Some(i) = c.find_stream(sid) else { return false }
+    c.streams[i].id == id && c.streams[i].window == window
+}
+
+pub fn Coordinator.media_control(mut c: Coordinator, id: tele_proto.PeerId, msg: tele_proto.ControlMsg, now: u64) {
+    match msg {
+        .WindowTeleportStart { session_id: sid, width, height, title, .. } => {
+            let bounds = tele_stream.Rect { x: 0, y: 0, width, height }
+            if c.add_stream(id, sid, true, false, bounds) {
+                c.host_ops.push(.OpenViewer { sid, mode: .Borderless, bounds, title: title.clone() })
+            }
+        },
+        .WindowTeleportBounds { session_id: sid, x, y, width, height } => {
+            if !c.owns(id, sid, true) || width > 8192 || height > 8192 || width == 0 || height == 0 { return }
+            let rect = tele_stream.Rect { x, y, width, height }
+            let _ = c.teleport.resize_proxy(sid.to_u64(), rect)
+            c.host_ops.push(.Bounds { sid, rect })
+        },
+        .WindowTeleportEnd { session_id, .. } => if c.owns(id, session_id, true) { c.stop(session_id, now, false) },
+        .RemoteDisplayStop { session_id } => if c.owns(id, session_id, false) { c.stop(session_id, now, false) },
+        .RemoteDisplayReq { session_id: sid, display_id, virtual_w: width, virtual_h: height, scale_milli, fps } => {
+            let bounds = tele_stream.Rect { x: 0, y: 0, width, height }
+            if !c.config.away_displays_enabled || !c.add_stream(id, sid, false, true, bounds) { return }
+            if display_id == 0 {
+                c.host_ops.push(.CreateVirtualDisplay { sid, width, height, scale: std.num.clamp(scale_milli, 1000, 3000) })
+            }
+            c.host_ops.push(.StartCapture { sid, target: display_id, is_window: false, fps: std.num.clamp(fps.to_u32(), 1, 120) })
+        },
+        _ => {},
+    }
+}
+
+// Keep the slice sequence in the inner wire header so retransmissions can
+// use a fresh transport sequence without changing jitter-buffer ordering.
+priv fn Coordinator.slices(mut c: Coordinator, id: tele_proto.PeerId, packets: Vec<Vec<u8>>, now: u64) {
+    for wire in packets {
+        let .Ok(slice) = tele_stream.decode_slice(wire) else { continue }
+        let h = slice.header
+        c.send(id, .VideoSlice { stream_id: h.stream_id, frame_id: h.frame_id, slice_idx: h.slice_index,
+            slice_count: h.slice_count, codec: h.codec_id.to_byte(), flags: h.flags, pts_us: h.capture_ts_us,
+            payload: wire.clone() }, now)
+    }
+}
+
+pub fn Coordinator.on_frame(mut c: Coordinator, sid: u32, meta: tele_host.TeleHostFrameMeta, data: [u8], now: u64) {
+    let .Some(i) = c.find_stream(sid) else { return }
+    if !c.streams[i].sending { return }
+    let .Some(codec) = tele_stream.CodecId.from_byte(meta.codec.to_u8()) else { return }
+    let id = c.streams[i].id
+    let key = meta.is_keyframe != 0
+    let bytes = Vec.new<u8>()
+    // The Linux host already emits TT v1. Raw RGBA is also accepted
+    // from simulated capture and hosts without a native tile encoder.
+    if codec == .TileNeon && data.len() >= 13 && data[0] == 84 && data[1] == 84 && data[2] == 1 && data[3] == 16 {
+        let tiles = ((meta.width.to_u64() + 15) / 16) * ((meta.height.to_u64() + 15) / 16)
+        if tiles == 0 { return }
+        let dirty = std.bytes.load_u32_be(data, 9).to_u64()
+        c.streams[i].metrics = tele_stream.ContentMetrics { dirty_tile_ratio_pm: (std.num.min(tiles, dirty) * 1000 / tiles).to_u32() }
+        bytes = data.to_vec()
+    } else if codec == .TileNeon {
+        let force = key || c.streams[i].force
+        let .Ok(frame) = c.streams[i].encoder.encode_frame(data, meta.width, meta.height, force) else { return }
+        c.streams[i].metrics = tele_stream.ContentMetrics { dirty_tile_ratio_pm: frame.dirty_ratio_pm,
+            frame_delta_energy: frame.delta_energy }
+        key = frame.is_keyframe
+        bytes = frame.bytes.clone()
+    } else {
+        bytes = data.to_vec()
+        c.streams[i].metrics = tele_stream.ContentMetrics {
+            frame_delta_energy: std.num.min<u64>(data.len() / 1024, 1000).to_u32() }
+    }
+    c.streams[i].force = false
+    c.streams[i].frame += 1
+    let fid = c.streams[i].frame
+    let metrics = c.streams[i].metrics
+    let _ = c.streams[i].classifier.classify(metrics)
+    c.streams[i].last_sent = now
+    if c.streams[i].sender.packetize(fid, codec, meta.pts_us, key, bytes) is .Ok(packets) {
+        c.slices(id, packets, now)
+    }
+}
+
+pub fn Coordinator.video(mut c: Coordinator, id: tele_proto.PeerId, p: tele_proto.DatagramPayload, now: u64) {
+    if p is .VideoSlice { stream_id, payload, .. } {
+        let .Some(i) = c.find_stream(stream_id) else { return }
+        if c.streams[i].id != id || c.streams[i].sending { return }
+        if c.streams[i].jitter.push(payload, now).is_ok() { c.streams[i].arrival = now }
+    }
+    if p is .VideoFeedback { stream_id, last_frame_id, nack_mask, want_idr, loss_ppm, jitter_us, arrival_delta_us } {
+        let .Some(i) = c.find_stream(stream_id) else { return }
+        if c.streams[i].id != id || !c.streams[i].sending { return }
+        c.keep_alive(id, now)
+        let missing = Vec.new<u32>()
+        for b in 0u32..32 {
+            if (nack_mask & (1u32 << b)) != 0 { missing.push(last_frame_id.saturating_add(b)) }
+        }
+        let nack = tele_stream.NackRequest { stream_id, missing, urgent_pli: want_idr }
+        let reply = c.streams[i].sender.handle_nack(nack, now)
+        let net = tele_stream.NetworkTelemetry { now_us: now, jitter_us: jitter_us.to_u64(),
+            loss_permille: std.num.min<u32>(1000, loss_ppm / 1000) }
+        if c.paths.health(id) is .Some(h) {
+            net.rtt_us = h.rtt_us.to_u64()
+            net.is_relay = (h.path_mask & 2) != 0
+        }
+        c.streams[i].bwe.on_loss_report(net.loss_permille, net.is_relay)
+        let sent = c.streams[i].last_sent
+        c.streams[i].remote_clock += std.num.max<i32>(0, arrival_delta_us).to_u64()
+        let arrival = c.streams[i].remote_clock
+        c.streams[i].bwe.on_packet_feedback(sent, arrival)
+        let decision = adapt(mut c.streams[i], net)
+        c.streams[i].force = reply.trigger_idr || decision.request_idr
+        c.host_ops.push(.Reconfigure { sid: stream_id, fps: decision.target_fps,
+            rate: decision.target_bitrate_kbps, idr: c.streams[i].force })
+        c.slices(id, reply.datagrams, now)
+    }
+}
+
+priv fn adapt(mut s: MediaSession, net: tele_stream.NetworkTelemetry) -> tele_stream.EncoderDecision {
+    s.actuator.decide(s.metrics, s.bwe, net)
+}
+
+priv fn Coordinator.play(mut c: Coordinator, i: u64, now: u64) {
+    let sid = c.streams[i].sid
+    let id = c.streams[i].id
+    let bounds = c.streams[i].bounds
+    if c.streams[i].jitter.play(now) is .Some(frame) {
+        let meta = tele_host.TeleHostFrameMeta { pts_us: frame.capture_ts_us, width: bounds.width, height: bounds.height,
+            codec: frame.codec_id.to_byte().to_u32(), is_keyframe: if frame.is_keyframe { 1 } else { 0 } }
+        let data = if frame.codec_id == .TileNeon {
+            if frame.bytes.len() < 13 { return }
+            meta.width = std.bytes.load_u16_be(frame.bytes, 5).to_u32()
+            meta.height = std.bytes.load_u16_be(frame.bytes, 7).to_u32()
+            let .Ok(rgba) = c.streams[i].decoder.decode_frame(frame.bytes) else {
+                c.streams[i].force = true
+                return
+            }
+            rgba
+        } else { frame.bytes.clone() }
+        meta.data_len = data.len().to_u32()
+        if !c.streams[i].window && c.streams[i].frame == 0 {
+            let _ = c.away.stream_ready(sid.to_u64(), tele_stream.DisplayGeometry {
+                width: meta.width, height: meta.height, scale_percent: 200 })
+        }
+        c.streams[i].frame = frame.frame_id
+        c.host_ops.push(.Present { sid, meta, data })
+        c.streams[i].force = false
+    }
+    let elapsed = now.saturating_sub(c.streams[i].feedback_us)
+    if elapsed < 20000 { return }
+    let nack = c.streams[i].jitter.feedback(now)
+    let base: u32 = if nack.missing.len() > 0 { nack.missing[0] } else { 0 }
+    let mask: u32 = 0
+    for seq in nack.missing {
+        if seq >= base && seq - base < 32 { mask = mask | (1u32 << (seq - base)) }
+    }
+    let delta = c.streams[i].arrival.saturating_sub(c.streams[i].remote_clock)
+    c.streams[i].remote_clock = c.streams[i].arrival
+    c.streams[i].feedback_us = now
+    let loss: u32 = 0
+    let jitter: u32 = 0
+    if c.paths.health(id) is .Some(h) {
+        loss = h.loss_ppm
+        jitter = h.jitter_us
+    }
+    c.send(id, .VideoFeedback { stream_id: sid, last_frame_id: base, nack_mask: mask,
+        want_idr: nack.urgent_pli || c.streams[i].force, loss_ppm: loss, jitter_us: jitter,
+        arrival_delta_us: std.num.min<u64>(delta, 1000000).to_i32() }, now)
+}
+
+pub fn Coordinator.tick(mut c: Coordinator, now: u64) {
+    if c.pending.is_some() && c.pairing.state is .Idle {
+        if c.wait_since == 0 { c.wait_since = now }
+        if now.saturating_sub(c.wait_since) >= c.pairing.timeout_us { c.cancel_pair() }
+    }
+    if c.pairing.expire_if_stale(now) { c.cancel_pair() }
+    if c.teleport.state() is .Teleporting { session_id, .. } {
+        let actions = c.teleport.tick(now)
+        if actions.len() > 0 {
+            c.unpark(actions)
+            c.stop(session_id.to_u32(), now, true)
+        }
+    }
+    for i in 0..c.streams.len() {
+        if !c.streams[i].sending { c.play(i, now) }
+    }
+    c.pump_files(now)
+    if c.ranging is .Some(r) { if now.saturating_sub(r.started) > 1500000 { c.ranging = .None } }
+}
+
+priv struct Ranging {
+    id: tele_proto.PeerId, round: u32, started: u64, initiator: bool,
+    local_echo: u64 = 0, received: u64 = 0, other_echo: u64 = 0, other_rx: u64 = 0,
+    cue: Option<tele_spatial.MotionCue> = .None,
+    bearing: tele_spatial.AoaResult = tele_spatial.AoaResult {}, snr: f32 = 0.0, other_snr: f32 = 0.0
+}
+
+priv fn chirp(slot: u32) -> Vec<f32> { tele_spatial.generate_chirp(slot, 48000, 24, 0.12) }
+
+priv fn Coordinator.motion(mut c: Coordinator, id: tele_proto.PeerId, event: tele_spatial.MotionEvent, now: u64) {
+    if c.ranging.is_some() || !c.automatic(id) { return }
+    if event is .TriggerUltrasonicRanging(cue) {
+        let round = c.next_id()
+        c.ranging = .Some(Ranging { id, round, started: now, initiator: true, cue: .Some(cue) })
+        c.send(id, .UltrasonicPing { round_id: round, phase: 0, t_self_echo_us: 0,
+            t_peer_rx_us: 0, azimuth_mdeg: 0, snr_db_x10: 0 }, now)
+        c.host_ops.push(.TransmitUltrasonic(chirp(0)))
+    }
+}
+
+pub fn Coordinator.on_sensor(mut c: Coordinator, s: tele_host.TeleHostSensorSample) {
+    let imu = tele_spatial.ImuSample { accel_x: s.accel_x, accel_y: s.accel_y, accel_z: s.accel_z,
+        gyro_x: s.gyro_x, gyro_y: s.gyro_y, gyro_z: s.gyro_z, lid_angle_deg: s.lid_angle_deg,
+        valid_mask: s.valid_mask, timestamp_us: s.timestamp_us }
+    for p in c.trust.peers_view() {
+        if p.allow_spatial && c.automatic(p.peer_id) {
+            let event = c.spatial.observe_imu(peer_num_id(p.peer_id), imu)
+            c.motion(p.peer_id, event, s.timestamp_us)
+        }
+    }
+}
+
+pub fn Coordinator.on_ble(mut c: Coordinator, id: tele_proto.PeerId, dbm: i32, now: u64) {
+    let .Some(p) = c.trust.lookup(id) else { return }
+    if !p.allow_spatial || !c.automatic(id) { return }
+    c.paths.observe_ble(id, dbm, now)
+    let sample = tele_spatial.BleRssiSample { peer_id: peer_num_id(id), rssi_dbm: dbm.to_f32(), timestamp_us: now }
+    let event = c.spatial.observe_ble(sample)
+    c.motion(id, event, now)
+}
+
+priv fn Coordinator.observe(mut c: Coordinator, id: tele_proto.PeerId, obs: tele_spatial.Observation) {
+    let num = peer_num_id(id)
+    if !c.automatic(id) || !c.spatial.observe_spatial(num, obs) { return }
+    let .Some(p) = c.spatial.placement(num) else { return }
+    let .Some(edge) = tele_layout.Edge.from_u8(p.edge.to_u8()) else { return }
+    let key = c.local_id.to_hex()
+    let .Some(n) = tele_layout.get_peer(c.layout, key) else { return }
+    let b = tele_layout.canvas_bounds(n)
+    let span = if edge == .Left || edge == .Right { b.height() } else { b.width() }
+    let offset = (p.offset_ratio * span.to_f64()).to_i32()
+    if tele_layout.apply_spatial_update(mut c.layout, id.to_hex(), key, edge, offset) { c.changed() }
+}
+
+pub fn Coordinator.ping(mut c: Coordinator, id: tele_proto.PeerId, p: tele_proto.DatagramPayload, now: u64) {
+    let .UltrasonicPing { round_id, phase, t_self_echo_us, t_peer_rx_us, snr_db_x10, .. } = p else { return }
+    if !c.automatic(id) { return }
+    if phase == 0 && c.ranging.is_none() {
+        c.ranging = .Some(Ranging { id, round: round_id, started: now, initiator: false })
+        return
+    }
+    let .Some(r) = c.ranging else { return }
+    if r.id != id || r.round != round_id || phase != 1 || !r.initiator { return }
+    let updated = Ranging { other_echo: t_self_echo_us, other_rx: t_peer_rx_us, other_snr: snr_db_x10.to_f32() / 10.0, ..r }
+    c.finish_range(updated, now)
+}
+
+pub fn Coordinator.on_audio(mut c: Coordinator, stereo: [f32], stamp: u64) {
+    let .Some(r) = c.ranging else { return }
+    if !c.automatic(r.id) || stereo.len() < 2 { return }
+    let mono = [stereo[2 * i] for i in 0u64..(stereo.len() / 2)]
+    let slot: u32 = if r.initiator { 0 } else { 1 }
+    let own = tele_spatial.matched_filter_detect(mono, chirp(slot))
+    let reference = chirp(1 - slot)
+    let peer = tele_spatial.matched_filter_detect(mono, reference)
+    let next = r.clone()
+    if own.valid && r.local_echo == 0 { next.local_echo = stamp + (own.sample_index * 1000000.0 / 48000.0).to_u64() }
+    if peer.valid && r.received == 0 {
+        next.received = stamp + (peer.sample_index * 1000000.0 / 48000.0).to_u64()
+        next.snr = peer.snr_db
+        // Isolate the peer arrival from our own centred echo.
+        let index = peer.sample_index.to_u64()
+        let start = index.saturating_sub(32)
+        let end = std.num.min(mono.len(), index + reference.len() + 32)
+        if end >= start + 16 {
+            next.bearing = tele_spatial.estimate_stereo_azimuth_deg(stereo[start * 2..end * 2], 48000, 0.12)
+        }
+        if !r.initiator { c.host_ops.push(.TransmitUltrasonic(chirp(1))) }
+    }
+    c.finish_range(next, stamp)
+}
+
+priv fn Coordinator.finish_range(mut c: Coordinator, r: Ranging, now: u64) {
+    c.ranging = .Some(r.clone())
+    if r.local_echo == 0 || r.received == 0 { return }
+    if !r.initiator {
+        c.send(r.id, .UltrasonicPing { round_id: r.round, phase: 1, t_self_echo_us: r.local_echo,
+            t_peer_rx_us: r.received, azimuth_mdeg: (r.bearing.azimuth_deg * 1000.0).to_i32(),
+            snr_db_x10: (r.snr * 10.0).to_i32() }, now)
+    } else if r.other_echo == 0 { return }
+    let range = tele_spatial.compute_twr_distance_m(r.local_echo.to_f64() / 1000000.0,
+        r.other_rx.to_f64() / 1000000.0, r.other_echo.to_f64() / 1000000.0,
+        r.received.to_f64() / 1000000.0, 0.0, r.snr, r.other_snr)
+    let obs = tele_spatial.Observation { range, bearing: r.bearing, motion: r.cue }
+    if c.paths.health(r.id) is .Some(h) {
+        if h.ble_rssi_dbm > -127 { obs.rssi_dbm = .Some(h.ble_rssi_dbm.to_f32()) }
+    }
+    c.observe(r.id, obs)
+    c.ranging = .None
+}
+
+pub fn Coordinator.has_capture(c: Coordinator, id: tele_proto.PeerId) -> bool {
+    for s in c.streams {
+        if s.id == id && s.sending && c.captures.contains(s.sid) { return true }
+    }
+    false
+}
+
+// Viewer-targeted events must stay on the associated peer, even while
+// another desktop owns the global cursor.
+pub fn Coordinator.proxy_input(mut c: Coordinator, e: tele_host.TeleHostInputEvent) -> bool {
+    for s in c.streams {
+        if s.sending || c.viewers.lookup(s.sid) != .Some(e.target_id) { continue }
+        let .Some(p) = c.trust.lookup(s.id) else { return true }
+        if !p.allow_kvm || !p.allow_video { return true }
+        let sid = s.sid
+        let id = s.id
+        if s.window && e.kind == tele_host.TELE_IN_WINDOW_DRAG {
+            if tele_layout.detect_edge_crossing(c.layout, c.local_id.to_hex(), e.x, e.y, e.dx, e.dy) is .Some(hop) {
+                if hop.to_peer == id.to_hex() {
+                    c.stop(sid, e.timestamp_us, true)
+                    return true
+                }
+            }
+            c.control(id, .WindowTeleportBounds { session_id: sid, x: e.x, y: e.y,
+                width: s.bounds.width, height: s.bounds.height })
+        } else { c.forward(id, e) }
+        return true
+    }
+    false
+}
+
+// A motion stopped at an unshared edge must leave the next sample
+// inside a display, otherwise the router cannot detect a return crossing.
+pub fn Coordinator.move_cursor(mut c: Coordinator, key: str, dx: i32, dy: i32) {
+    let x = c.cx.saturating_add(dx)
+    let y = c.cy.saturating_add(dy)
+    let .Some(n) = tele_layout.get_peer(c.layout, key) else { return }
+    for d in n.displays {
+        if d.contains_native(x, y) {
+            c.cx = x
+            c.cy = y
+            return
+        }
+    }
+    for d in n.displays {
+        if d.contains_native(c.cx, c.cy) {
+            let right = d.x.to_i64() + d.width.to_i64() - 1
+            let bottom = d.y.to_i64() + d.height.to_i64() - 1
+            c.cx = std.num.clamp(x.to_i64(), d.x.to_i64(), right).to_i32()
+            c.cy = std.num.clamp(y.to_i64(), d.y.to_i64(), bottom).to_i32()
+            return
+        }
+    }
+}

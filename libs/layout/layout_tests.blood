@@ -1,0 +1,268 @@
+namespace tele_layout
+
+priv fn screen(id: u32) -> DisplayRect {
+    DisplayRect { id: id, x: 0, y: 0, width: 100, height: 80 }
+}
+
+priv fn node(key: str, d: DisplayRect) -> PeerNode {
+    let displays = Vec.new<DisplayRect>()
+    displays.push(d)
+    PeerNode { peer_key: key.clone(), name: key.clone(), pos_x: 0, pos_y: 0, displays: move displays }
+}
+
+priv fn pair(edge: Edge, offset: i32) -> LayoutCanvas {
+    let c = LayoutCanvas.new("A")
+    upsert_peer(mut c, node("A", screen(1)))
+    upsert_peer(mut c, node("B", screen(2)))
+    snap_peer_to_edge(mut c, "B", "A", edge, offset)
+    c
+}
+
+test "horizontal chain and reverse, bounded carry" {
+    let c = pair(.Right, 0)
+    assert upsert_peer(mut c, node("C", screen(3)))
+    assert snap_peer_to_edge(mut c, "C", "B", .Right, 0)
+    let path = route_chained_crossing(c, "A", 99, 30, 105, 0, 8)
+    assert path.len() == 2
+    assert path[0].to_peer == "B" && path[0].carry_dx == 104
+    assert path[1].from_peer == "B" && path[1].to_peer == "C"
+    assert path[1].carry_dx == 4 && path[1].target_x == 0
+    assert path[1].target_y == 30 && path[1].entry_edge == .Left
+    let back = route_chained_crossing(c, "C", 0, 30, -105, 0, 8)
+    assert back.len() == 2
+    assert back[0].to_peer == "B" && back[1].to_peer == "A"
+    assert back[1].carry_dx == -4 && back[1].target_x == 99
+    assert route_chained_crossing(c, "C", 0, 30, -105, 0, 1).len() == 1
+    assert route_chained_crossing(c, "C", 0, 30, -105, 0, 0).len() == 0
+}
+
+test "vertical chain and reverse" {
+    let c = pair(.Bottom, 0)
+    assert upsert_peer(mut c, node("C", screen(3)))
+    assert snap_peer_to_edge(mut c, "C", "B", .Bottom, 0)
+    let path = route_chained_crossing(c, "A", 20, 79, 0, 83, 4)
+    assert path.len() == 2
+    assert path[0].to_peer == "B" && path[1].to_peer == "C"
+    assert path[1].exit_edge == .Bottom && path[1].target_y == 0
+    assert path[1].carry_dy == 2 && path[1].target_x == 20
+    let back = route_chained_crossing(c, "C", 20, 0, 0, -83, 4)
+    assert back.len() == 2
+    assert back[0].to_peer == "B" && back[1].to_peer == "A"
+    assert back[1].exit_edge == .Top && back[1].target_y == 79
+    assert back[1].carry_dy == -2
+}
+
+test "internal native monitor seams and negative origin" {
+    let c = pair(.Right, 0)
+    let ds = Vec.new<DisplayRect>()
+    let left = screen(7)
+    left.x = -100
+    ds.push(left)
+    ds.push(screen(8))
+    assert set_peer_displays(mut c, "A", move ds)
+    assert detect_edge_crossing(c, "A", -1, 5, 2, 0) is .None
+    assert detect_edge_crossing(c, "A", 0, 5, -1, 0) is .None
+    let path = route_chained_crossing(c, "A", -1, 5, 103, 0, 2)
+    assert path.len() == 1
+    assert path[0].to_display_id == 2 && path[0].carry_dx == 2
+    let back = route_chained_crossing(c, "B", 0, 5, -1, 0, 1)
+    assert back[0].to_display_id == 8 && back[0].target_x == 99
+}
+
+test "Retina and standard DPI transfer in both directions" {
+    let c = LayoutCanvas.new("A")
+    let retina = DisplayRect { id: 1, x: 0, y: 0, width: 2880, height: 1800, scale_milli: 2000 }
+    let hd = DisplayRect { id: 2, x: 0, y: 0, width: 1920, height: 1080 }
+    assert upsert_peer(mut c, node("A", retina))
+    assert upsert_peer(mut c, node("B", hd))
+    assert snap_peer_to_edge(mut c, "B", "A", .Right, 0)
+    let path = route_chained_crossing(c, "A", 2879, 900, 9, 0, 1)
+    assert path.len() == 1
+    assert path[0].target_y == 450 && path[0].carry_dx == 4
+    assert path[0].src_scale_milli == 2000 && path[0].dst_scale_milli == 1000
+    assert path[0].pos_norm_u16 == 27332
+    assert (path[0].pos_norm_u16.to_i64() * 1079 + 32767) / 65535 == path[0].target_y.to_i64()
+    let back = route_chained_crossing(c, "B", 0, 450, -5, 0, 1)
+    assert back[0].target_y == 900 && back[0].carry_dx == -8
+    assert back[0].target_x == 2879
+    assert detect_edge_crossing(c, "B", 0, 900, -1, 0) is .None
+    assert scale_motion_delta(-3, 2000, 1000) == -2
+    assert scale_to_logical(-150, 1500) == -100
+    assert logical_to_native(77, 0) == 77
+    assert logical_to_native(2000000000, 2000) == std.i32.MAX
+}
+
+test "shared spans are half open and checked at the intersection" {
+    let c = pair(.Right, 40)
+    assert detect_edge_crossing(c, "A", 99, 39, 1, 0) is .None
+    assert detect_edge_crossing(c, "A", 99, 40, 1, 0) is .Some(_)
+    assert detect_edge_crossing(c, "B", 0, 40, -1, 0) is .None
+    let path = route_chained_crossing(c, "A", 90, 35, 20, 10, 1)
+    assert path[0].target_y == 0 && path[0].carry_dy == 5
+    assert path[0].pos_norm_u16 == 0
+    assert snap_peer_to_edge(mut c, "B", "A", .Top, -50)
+    assert detect_edge_crossing(c, "A", 50, 0, 0, -1) is .None
+    let top = route_chained_crossing(c, "A", 49, 0, 0, -1, 1)
+    assert top.len() == 1
+    assert top[0].target_x == 99 && top[0].pos_norm_u16 == 65535
+    assert detect_edge_crossing(c, "A", 49, 1, 0, -1) is .None
+}
+
+test "edge encodings and signed manual snap offsets" {
+    let c = pair(.Right, 0)
+    for e in [Edge.Left, Edge.Right, Edge.Top, Edge.Bottom] {
+        assert Edge.from_u8(e.to_u8()) == .Some(e)
+        assert e.opposite().opposite() == e
+        for offset in [-12i32, 15] {
+            assert snap_peer_to_edge(mut c, "B", "A", e, offset)
+            let p = c.peers[1].pos_x
+            let q = c.peers[1].pos_y
+            assert match e {
+                .Left => p == -100 && q == offset,
+                .Right => p == 100 && q == offset,
+                .Top => p == offset && q == -80,
+                .Bottom => p == offset && q == 80,
+            }
+            assert local_barrier_edge_mask(c) == e.bit()
+        }
+    }
+    assert Edge.from_u8(4) is .None
+    assert magnetic_snap_position(c, "B", 95, 10, 5) == (100, 10)
+    assert magnetic_snap_position(c, "B", 94, 10, 5) == (94, 10)
+    assert magnetic_snap_position(c, "B", 8, -82, 3) == (8, -80)
+    assert magnetic_snap_position(c, "B", 99, 200, 3) == (99, 200)
+}
+
+test "spatial updates cannot override locks, disabled devices or local placement" {
+    let c = pair(.Left, 0)
+    for enabled in [false, true] {
+        for locked in [false, true] {
+            assert set_auto_position(mut c, "B", enabled)
+            assert set_manual_locked(mut c, "B", locked)
+            let before = c.clone()
+            let allowed = enabled && !locked
+            assert apply_spatial_position(mut c, "B", 23, -40) == allowed
+            if allowed { assert c.peers[1].pos_y == -40 }
+            assert apply_spatial_update(mut c, "B", "A", .Bottom, 8) == allowed
+            if allowed {
+                assert c.peers[1].pos_y == 80 && c.peers[1].pos_x == 8
+                assert c.generation == before.generation + 2
+            } else { assert c == before }
+        }
+    }
+    let before = c.clone()
+    assert !apply_spatial_position(mut c, "A", 2, 3)
+    assert !apply_spatial_update(mut c, "A", "B", .Top, 8)
+    assert !snap_peer_to_edge(mut c, "A", "A", .Top, 0)
+    assert !set_peer_online(mut c, "unknown", false)
+    assert c == before
+    assert set_manual_position(mut c, "B", -5, 6, true)
+    assert c.peers[1].manual_locked && c.peers[1].pos_x == -5
+}
+
+test "availability and peer lifecycle update masks and routing" {
+    let c = pair(.Right, 0)
+    assert upsert_peer(mut c, node("C", screen(3)))
+    assert snap_peer_to_edge(mut c, "C", "A", .Top, 0)
+    assert local_barrier_edge_mask(c) == 6
+    assert barrier_edge_mask(c, "B") == EDGE_MASK_LEFT
+    assert set_peer_online(mut c, "B", false)
+    assert local_barrier_edge_mask(c) == EDGE_MASK_TOP
+    assert detect_edge_crossing(c, "A", 99, 20, 1, 0) is .None
+    assert set_peer_away(mut c, "C", true)
+    assert local_barrier_edge_mask(c) == 0
+    assert set_peer_online(mut c, "B", true)
+    assert set_peer_pinned_away(mut c, "B", true)
+    assert local_barrier_edge_mask(c) == EDGE_MASK_RIGHT
+    assert set_peer_away(mut c, "B", true)
+    assert barrier_edge_mask(c, "B") == 0
+    assert detect_edge_crossing(c, "B", 0, 20, -1, 0) is .None
+    assert set_peer_away(mut c, "B", false)
+    assert local_barrier_edge_mask(c) == 2
+    assert upsert_peer(mut c, node("B", screen(5)))
+    assert peer_count(c) == 3 && c.peers[1].displays[0].id == 5
+    assert remove_peer(mut c, "B")
+    assert !remove_peer(mut c, "B")
+    assert get_peer(c, "B") is .None && peer_count(c) == 2
+}
+
+test "away catalog includes offline pins and omits virtual monitors from counts" {
+    let c = pair(.Right, 0)
+    assert set_peer_pinned_away(mut c, "A", true)
+    assert away_display_targets(c, 0, 0, 0).len() == 0
+    assert set_peer_away(mut c, "B", true)
+    let virtual = screen(3)
+    virtual.is_virtual = true
+    assert upsert_peer(mut c, node("C", virtual))
+    assert set_peer_pinned_away(mut c, "C", true)
+    assert set_peer_online(mut c, "C", false)
+    let targets = away_display_targets(c, 1365, 769, 1500)
+    assert targets.len() == 2
+    assert targets[0].away_from_desk && targets[0].physical_display_count == 1
+    assert targets[1].pinned && !targets[1].online && targets[1].physical_display_count == 0
+    assert targets[1].recommended_width == 1364 && targets[1].recommended_height == 768
+    assert targets[1].recommended_scale_milli == 1500
+    let primary = away_display_targets(c, 0, 0, 0)
+    assert primary[0].recommended_width == 100 && primary[0].recommended_height == 80
+    assert remove_peer(mut c, "A")
+    let fallback = away_display_targets(c, 0, 0, 0)
+    assert fallback[0].recommended_width == 1920 && fallback[0].recommended_height == 1080
+    assert fallback[0].recommended_scale_milli == 1000 && fallback[0].recommended_fps == 60
+}
+
+test "away streaming clamps local refresh to 30 through 120 fps" {
+    let c = pair(.Right, 0)
+    assert set_peer_away(mut c, "B", true)
+    c.peers[0].displays[0].refresh_mhz = 144000
+    assert away_display_targets(c, 0, 0, 0)[0].recommended_fps == 120
+    c.peers[0].displays[0].refresh_mhz = 24000
+    assert away_display_targets(c, 0, 0, 0)[0].recommended_fps == 30
+}
+
+test "popover JSON preserves escaped text, native dimensions and logical placement" {
+    let c = pair(.Right, 0)
+    let b = node("B", screen(2))
+    b.name = "Desk \"two\"\n\\studio"
+    b.displays[0].scale_milli = 2000
+    b.pos_x = 100
+    b.pinned_away = true
+    assert upsert_peer(mut c, move b)
+    let root = std.json.Value.parse(to_state_json(c))?
+    assert root.get("generation")?.as_u64() == .Some(c.generation)
+    assert root.get("local_peer_key")?.as_str() == .Some("A")
+    assert root.get("local_barrier_mask")?.as_u64() == .Some(2)
+    assert root.get("peers")?.at(0)?.get("is_local")?.as_bool() == .Some(true)
+    let peer = root.get("peers")?.at(1)?
+    assert peer.get("is_local")?.as_bool() == .Some(false)
+    assert peer.get("name")?.as_str() == .Some("Desk \"two\"\n\\studio")
+    assert peer.get("bounds")?.get("max_x")?.as_i64() == .Some(150)
+    assert peer.get("barrier_mask")?.as_u64() == .Some(1)
+    assert peer.get("auto_position")?.as_bool() == .Some(true)
+    assert peer.get("manual_locked")?.as_bool() == .Some(false)
+    assert peer.get("online")?.as_bool() == .Some(true)
+    assert peer.get("away_from_desk")?.as_bool() == .Some(false)
+    assert peer.get("pinned_away")?.as_bool() == .Some(true)
+    let d = peer.get("displays")?.at(0)?
+    assert d.get("width")?.as_u64() == .Some(100)
+    assert d.get("logical_width")?.as_u64() == .Some(50)
+    let target = root.get("away_targets")?.at(0)?
+    assert target.get("peer_key")?.as_str() == .Some("B")
+    assert target.get("recommended_height")?.as_u64() == .Some(80)
+}
+
+test "Retina seams preserve odd pixels and both normalized endpoints" {
+    let c = LayoutCanvas.new("A")
+    let d = screen(1)
+    d.scale_milli = 2000
+    assert upsert_peer(mut c, node("A", d))
+    assert upsert_peer(mut c, node("B", d))
+    assert snap_peer_to_edge(mut c, "B", "A", .Right, 0)
+    let last = route_chained_crossing(c, "A", 99, 79, 1, 0, 1)
+    assert last[0].target_y == 79 && last[0].pos_norm_u16 == 65535
+    let first = route_chained_crossing(c, "A", 99, 0, 1, 0, 1)
+    assert first[0].target_y == 0 && first[0].pos_norm_u16 == 0
+    assert snap_peer_to_edge(mut c, "B", "A", .Right, 10)
+    assert detect_edge_crossing(c, "A", 99, 19, 1, 0) is .None
+    let odd = route_chained_crossing(c, "A", 99, 21, 1, 0, 1)
+    assert odd[0].target_y == 1
+}

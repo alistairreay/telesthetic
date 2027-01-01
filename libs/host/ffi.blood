@@ -1,0 +1,193 @@
+namespace tele_host
+pub const TELE_HOST_OK: i32 = 0
+pub const TELE_HOST_ERR_UNSUP: i32 = -1
+pub const TELE_HOST_ERR_PERM: i32 = -2
+pub const TELE_HOST_ERR_ARG: i32 = -3
+pub const TELE_HOST_ERR_IO: i32 = -4
+pub const TELE_HOST_ERR_BUSY: i32 = -5
+pub const TELE_CAP_INPUT_CAPTURE: u32 = 1
+pub const TELE_CAP_INPUT_EMULATE: u32 = 2
+pub const TELE_CAP_SCREEN_CAPTURE: u32 = 4
+pub const TELE_CAP_WINDOW_CAPTURE: u32 = 8
+pub const TELE_CAP_VIRTUAL_DISPLAY: u32 = 16
+pub const TELE_CAP_HW_VIDEO_ENC: u32 = 32
+pub const TELE_CAP_HW_VIDEO_DEC: u32 = 64
+pub const TELE_CAP_ULTRASONIC_IO: u32 = 128
+pub const TELE_CAP_IMU_SENSOR: u32 = 256
+pub const TELE_CAP_CLIPBOARD: u32 = 512
+pub const TELE_CAP_FILE_DND: u32 = 1024
+pub const TELE_CAP_NATIVE_TRAY: u32 = 2048
+pub const TELE_CAP_TRACKPAD_GEST: u32 = 4096
+pub const TELE_IN_NONE: u32 = 0
+pub const TELE_IN_POINTER_MOTION: u32 = 1
+pub const TELE_IN_POINTER_ABS: u32 = 2
+pub const TELE_IN_BUTTON: u32 = 3
+pub const TELE_IN_SCROLL: u32 = 4
+pub const TELE_IN_KEY: u32 = 5
+pub const TELE_IN_GESTURE: u32 = 6
+pub const TELE_IN_WINDOW_DRAG: u32 = 7
+pub const TELE_IN_FILE_DRAG: u32 = 8
+pub const TELE_IN_RECLAIM: u32 = 9
+pub const TELE_CODEC_TILE_NEON: u32 = 1
+pub const TELE_CODEC_H264: u32 = 2
+pub const TELE_CODEC_HEVC: u32 = 3
+pub const TELE_CLIP_TEXT: u32 = 1
+pub const TELE_CLIP_HTML: u32 = 2
+pub const TELE_CLIP_RTF: u32 = 3
+pub const TELE_CLIP_PNG: u32 = 4
+pub const TELE_UI_ACT_NONE: u32 = 0
+pub const TELE_UI_ACT_TOGGLE_AUTO: u32 = 1
+pub const TELE_UI_ACT_PAIR_ACCEPT: u32 = 2
+pub const TELE_UI_ACT_PAIR_START: u32 = 3
+pub const TELE_UI_ACT_MOVE_DISPLAY: u32 = 4
+pub const TELE_UI_ACT_OPEN_DISPLAY: u32 = 5
+pub const TELE_UI_ACT_TOGGLE_AWAY: u32 = 6
+pub const TELE_UI_ACT_REVOKE_PEER: u32 = 7
+pub const TELE_UI_ACT_QUIT: u32 = 8
+pub const TELE_UI_ACT_COMPLETE_SETUP: u32 = 9
+pub const TELE_UI_ACT_OPEN_PRIVACY: u32 = 10
+pub const TELE_UI_ACT_PAIR_CANCEL: u32 = 11
+pub const TELE_UI_ACT_OPEN_SETUP: u32 = 12
+pub const TELE_UI_ACT_RENAME_DEVICE: u32 = 13
+pub const TELE_UI_ACT_PAIR_TICKET: u32 = 14
+pub const TELE_UI_ACT_CLOSE_DISPLAY: u32 = 15
+pub const TELE_UI_ACT_TOGGLE_MENUBAR: u32 = 16
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostClock {
+    pub monotonic_us: u64 = 0
+    pub clipboard_gen: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostDisplayInfo {
+    pub display_id: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub scale_milli: u32 = 0
+    pub refresh_mhz: u32 = 0
+    pub is_primary: u8 = 0
+    pub is_virtual: u8 = 0
+    pub _pad: [u8; 2] = [0; 2]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostWindowInfo {
+    pub window_id: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pid: u32 = 0
+    pub flags: u32 = 0
+    pub _pad: u32 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostInputEvent {
+    pub kind: u32 = 0
+    pub code: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub dx: i32 = 0
+    pub dy: i32 = 0
+    pub value: u32 = 0
+    pub target_id: u32 = 0
+    pub timestamp_us: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct TeleHostSensorSample {
+    pub accel_x: f32 = 0.0
+    pub accel_y: f32 = 0.0
+    pub accel_z: f32 = 0.0
+    pub gyro_x: f32 = 0.0
+    pub gyro_y: f32 = 0.0
+    pub gyro_z: f32 = 0.0
+    pub lid_angle_deg: f32 = -1.0
+    pub valid_mask: u32 = 0
+    pub timestamp_us: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostFrameMeta {
+    pub pts_us: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub codec: u32 = 0
+    pub data_len: u32 = 0
+    pub is_keyframe: u8 = 0
+    pub is_window: u8 = 0
+    pub _pad: [u8; 6] = [0; 6]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostAudioStamp {
+    pub timestamp_us: u64 = 0
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub frames: u32 = 0
+    pub _pad: u32 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostClipMeta {
+    pub format: u32 = 0
+    pub data_len: u32 = 0
+    pub is_private: u8 = 0
+    pub is_files: u8 = 0
+    pub _pad: [u8; 6] = [0; 6]
+    pub change_count: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostUiAction {
+    pub kind: u32 = 0
+    pub flags: u32 = 0
+    pub arg_x: i32 = 0
+    pub arg_y: i32 = 0
+    pub target_lo: u32 = 0
+    pub target_hi: u32 = 0
+    pub code_num: u32 = 0
+    pub _pad: u32 = 0
+}
+
+pub shareable extern service HostFfi {
+    fn init(headless: u8) -> u32 = "tele_host_init"
+    fn shutdown(host: u32) -> i32 = "tele_host_shutdown"
+    fn capabilities(host: u32) -> u32 = "tele_host_capabilities"
+    fn read_clock(host: u32, mut out_clock: TeleHostClock) -> i32 = "tele_host_read_clock"
+    fn list_displays(host: u32, mut out_list: [TeleHostDisplayInfo]) -> i32 = "tele_host_list_displays"
+    fn create_virtual_display(host: u32, width: u32, height: u32, scale_milli: u32, refresh_mhz: u32) -> u32 = "tele_host_create_virtual_display"
+    fn destroy_virtual_display(host: u32, display_id: u32) -> i32 = "tele_host_destroy_virtual_display"
+    fn active_drag_window(host: u32, mut out_win: TeleHostWindowInfo, mut out_title: [u8]) -> i32 = "tele_host_active_drag_window"
+    fn park_window(host: u32, window_id: u32, parked: u8, restore_x: i32, restore_y: i32) -> i32 = "tele_host_park_window"
+    fn input_set_capture(host: u32, active: u8, barrier_edge_mask: i32) -> i32 = "tele_host_input_set_capture"
+    fn input_poll(host: u32, mut out_events: [TeleHostInputEvent]) -> i32 = "tele_host_input_poll"
+    fn input_inject(host: u32, ev: TeleHostInputEvent) -> i32 = "tele_host_input_inject"
+    fn input_release_all(host: u32) -> i32 = "tele_host_input_release_all"
+    fn cursor_warp(host: u32, x: i32, y: i32, visible: u8) -> i32 = "tele_host_cursor_warp"
+    fn stream_start_capture(host: u32, target_id: u32, is_window: u8, fps: u32, bitrate_kbps: u32, preferred_codec: u32) -> u32 = "tele_host_stream_start_capture"
+    fn stream_reconfigure(host: u32, stream_id: u32, fps: u32, bitrate_kbps: u32, request_idr: u8) -> i32 = "tele_host_stream_reconfigure"
+    fn stream_poll_encoded(host: u32, stream_id: u32, mut out_meta: TeleHostFrameMeta, mut out_data: [u8]) -> i32 = "tele_host_stream_poll_encoded"
+    fn stream_stop_capture(host: u32, stream_id: u32) -> i32 = "tele_host_stream_stop_capture"
+    fn viewer_open(host: u32, borderless_window: u8, fullscreen_space: u8, x: i32, y: i32, width: u32, height: u32, title: [u8]) -> u32 = "tele_host_viewer_open"
+    fn viewer_present_encoded(host: u32, viewer_id: u32, meta: TeleHostFrameMeta, data: [u8]) -> i32 = "tele_host_viewer_present_encoded"
+    fn viewer_present_rgba(host: u32, viewer_id: u32, width: u32, height: u32, rgba: [u8]) -> i32 = "tele_host_viewer_present_rgba"
+    fn viewer_set_bounds(host: u32, viewer_id: u32, x: i32, y: i32, width: u32, height: u32) -> i32 = "tele_host_viewer_set_bounds"
+    fn viewer_close(host: u32, viewer_id: u32) -> i32 = "tele_host_viewer_close"
+    fn sensor_read(host: u32, mut out_sample: TeleHostSensorSample) -> i32 = "tele_host_sensor_read"
+    fn audio_ultrasonic_tx(host: u32, mono_48k: [f32], mut out_stamp: TeleHostAudioStamp) -> i32 = "tele_host_audio_ultrasonic_tx"
+    fn audio_ultrasonic_rx(host: u32, @ptr mut out_interleaved_stereo_48k: [f32], max_frames: std.ffi.CSize, mut out_stamp: TeleHostAudioStamp) -> i32 = "tele_host_audio_ultrasonic_rx"
+    fn clipboard_read(host: u32, mut out_meta: TeleHostClipMeta, mut out_buf: [u8]) -> i32 = "tele_host_clipboard_read"
+    fn clipboard_write(host: u32, format: u32, marker: [u8], data: [u8]) -> i32 = "tele_host_clipboard_write"
+    fn dnd_active_files(host: u32, mut out_paths_nul_sep: [u8]) -> i32 = "tele_host_dnd_active_files"
+    fn dnd_begin_native_drag(host: u32, x: i32, y: i32, paths_nul_sep: [u8]) -> i32 = "tele_host_dnd_begin_native_drag"
+    fn ui_update_state_json(host: u32, json: [u8]) -> i32 = "tele_host_ui_update_state_json"
+    fn ui_show_edge_glow(host: u32, edge_mask: u32, intensity: f32) -> i32 = "tele_host_ui_show_edge_glow"
+    fn ui_poll_action(host: u32, mut out_action: TeleHostUiAction) -> i32 = "tele_host_ui_poll_action"
+    fn ui_poll_text(host: u32, mut out_meta: TeleHostUiAction, mut out_utf8: [u8]) -> i32 = "tele_host_ui_poll_text"
+    fn ui_pump(host: u32, timeout_ms: u32) -> i32 = "tele_host_ui_pump"
+}

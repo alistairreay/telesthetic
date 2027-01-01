@@ -1,0 +1,101 @@
+namespace tele_spatial
+
+pub const SPEED_OF_SOUND_MPS: f64 = 343.0
+pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48000
+pub const CHIRP_MIN_HZ: f64 = 18500.0
+pub const CHIRP_MAX_HZ: f64 = 21500.0
+pub const SENSOR_VALID_ACCEL: u32 = 1
+pub const SENSOR_VALID_GYRO: u32 = 2
+pub const SENSOR_VALID_LID: u32 = 4
+priv const PI: f64 = 3.141592653589793
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Left, Right, Top, Bottom }
+
+@derive(Copy, Eq, Show)
+pub enum PositionSource { Manual, Acoustic, Ble }
+
+@derive(Copy)
+pub struct Vec2 { pub x: f64, pub y: f64 }
+
+pub fn version() -> u32 { 1u32 }
+
+priv fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+pub fn Edge.opposite(e: Edge) -> Edge {
+    match e {
+        .Left => .Right, .Right => .Left, .Top => .Bottom, .Bottom => .Top
+    }
+}
+
+pub fn Edge.to_u8(e: Edge) -> u8 {
+    match e {
+        .Left => 0, .Right => 1, .Top => 2, .Bottom => 3
+    }
+}
+
+pub fn speed_of_sound_mps(temp_c: f64) -> f64 { 331.3 + 0.606 * temp_c }
+
+priv struct SpatialPeer {
+    priv monitor: MotionMonitor
+    priv solver: LayoutSolver
+}
+
+pub struct SpatialCoordinator {
+    priv peers: Vec<SpatialPeer> = []
+}
+
+pub fn SpatialCoordinator.new() -> SpatialCoordinator { SpatialCoordinator {} }
+
+/// Preserve the existing placement and motion history on duplicate registration.
+pub fn SpatialCoordinator.register_peer(mut c: SpatialCoordinator, peer_id: u64,
+    edge: Edge, xy_m: Vec2, auto_position_enabled: bool) -> bool {
+    if c.placement(peer_id) is .Some(_) { return false }
+    let peer = SpatialPeer {
+        monitor: MotionMonitor.new(peer_id, auto_position_enabled),
+        solver: LayoutSolver.new(edge, xy_m, auto_position_enabled)
+    }
+    c.peers.push(move peer)
+    true
+}
+
+pub fn SpatialCoordinator.set_auto_position(mut c: SpatialCoordinator, peer_id: u64, enabled: bool) -> bool {
+    for p in mut c.peers {
+        if p.monitor.peer_id == peer_id {
+            p.monitor.set_auto_position(enabled)
+            p.solver.set_auto_position(enabled)
+            return true
+        }
+    }
+    false
+}
+
+pub fn SpatialCoordinator.observe_imu(mut c: SpatialCoordinator, peer_id: u64, s: ImuSample) -> MotionEvent {
+    for p in mut c.peers {
+        if p.monitor.peer_id == peer_id { return p.monitor.observe_imu(s) }
+    }
+    .None
+}
+
+pub fn SpatialCoordinator.observe_ble(mut c: SpatialCoordinator, s: BleRssiSample) -> MotionEvent {
+    for p in mut c.peers {
+        if p.monitor.peer_id == s.peer_id { return p.monitor.observe_ble(s) }
+    }
+    .None
+}
+
+pub fn SpatialCoordinator.observe_spatial(mut c: SpatialCoordinator, peer_id: u64, obs: Observation) -> bool {
+    for p in mut c.peers {
+        if p.monitor.peer_id == peer_id { return p.solver.observe(obs) }
+    }
+    false
+}
+
+pub fn SpatialCoordinator.placement(c: SpatialCoordinator, peer_id: u64) -> Option<Placement> {
+    for p in c.peers {
+        if p.monitor.peer_id == peer_id { return .Some(p.solver.placement) }
+    }
+    .None
+}

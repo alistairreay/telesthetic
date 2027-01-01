@@ -1,0 +1,100 @@
+namespace tele_share
+pub fn version() -> u32 { 1 }
+
+@derive(Copy, Eq, Hash)
+pub struct PeerId { pub bytes: [u8; 32] }
+
+pub fn PeerId.from_bytes(bytes: [u8; 32]) -> PeerId { PeerId { bytes } }
+pub fn PeerId.zero() -> PeerId { PeerId.from_bytes(digest_zero()) }
+
+pub fn PeerId.from_u64(value: u64) -> PeerId {
+    let bytes = digest_zero()
+    let n = value
+    for i in 0..8 {
+        bytes[31 - i] = (n % 256).to_u8()
+        n = n / 256
+    }
+    PeerId.from_bytes(bytes)
+}
+
+pub fn digest_zero() -> [u8; 32] { [0u8; 32] }
+pub fn digest_hex(d: [u8; 32]) -> str { std.enc.hex_32(d) }
+pub fn digest_cmp(a: [u8; 32], b: [u8; 32]) -> Ordering { std.bytes.cmp(a, b) }
+pub fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool { digest_cmp(a, b) is .Equal }
+
+pub const DEFAULT_MAX_ITEM_BYTES: u64 = 67108864
+pub const HARD_MAX_ITEM_BYTES: u64 = 134217728
+pub const DEFAULT_MAX_INFLIGHT_BYTES: u64 = 268435456
+
+@derive(Copy, Eq, Show)
+pub enum BudgetError {
+    ItemTooLarge { requested: u64, limit: u64 },
+    InflightExhausted { requested: u64, available: u64 },
+}
+
+@derive(Copy)
+pub struct BudgetLease { pub id: u64, pub bytes: u64 }
+
+pub struct ByteBudget {
+    priv item_limit: u64,
+    priv capacity: u64,
+    priv used: u64,
+    priv serial: u64,
+    priv leases: Map<u64, u64>,
+}
+
+pub fn ByteBudget.new() -> ByteBudget {
+    ByteBudget.with_limits(DEFAULT_MAX_ITEM_BYTES, DEFAULT_MAX_INFLIGHT_BYTES)
+}
+
+pub fn ByteBudget.with_limits(max_item_bytes: u64, max_inflight_bytes: u64) -> ByteBudget {
+    ByteBudget {
+        item_limit: smaller(max_item_bytes, HARD_MAX_ITEM_BYTES),
+        capacity: max_inflight_bytes,
+        used: 0,
+        serial: 0,
+        leases: Map.new(),
+    }
+}
+
+pub fn ByteBudget.in_flight_bytes(b: ByteBudget) -> u64 { b.used }
+pub fn ByteBudget.available_bytes(b: ByteBudget) -> u64 { b.capacity - b.used }
+pub fn ByteBudget.max_item_bytes(b: ByteBudget) -> u64 { b.item_limit }
+pub fn ByteBudget.max_inflight_bytes(b: ByteBudget) -> u64 { b.capacity }
+pub fn ByteBudget.active_lease_count(b: ByteBudget) -> u64 { b.leases.len() }
+
+pub fn ByteBudget.release_by_id(mut b: ByteBudget, lease_id: u64) -> bool {
+    if b.leases.remove(lease_id) is .Some(size) {
+        b.used -= size
+        return true
+    }
+    false
+}
+
+pub fn ByteBudget.release(mut b: ByteBudget, move lease: BudgetLease) -> bool {
+    b.release_by_id(lease.id)
+}
+
+// A manifest has already passed the item limit for each file separately.
+priv fn reserve_total(mut budget: ByteBudget, requested: u64, replacing: u64) -> BudgetLease fails { BudgetError } {
+    let credit = budget.leases.get(replacing) ?? 0u64
+    let available = budget.available_bytes() + credit
+    if requested > available { fail .InflightExhausted { requested, available } }
+    if replacing != 0 { budget.release_by_id(replacing) }
+    budget.serial += 1
+    budget.used += requested
+    budget.leases.insert(budget.serial, requested)
+    BudgetLease { id: budget.serial, bytes: requested }
+}
+
+priv fn reserve_item(mut budget: ByteBudget, requested: u64, replacing: u64) -> BudgetLease fails { BudgetError } {
+    if requested > budget.item_limit { fail .ItemTooLarge { requested, limit: budget.item_limit } }
+    reserve_total(mut budget, requested, replacing)?
+}
+
+pub fn ByteBudget.try_acquire(mut b: ByteBudget, bytes: u64) -> BudgetLease fails { BudgetError } {
+    reserve_item(mut b, bytes, 0)?
+}
+
+priv fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

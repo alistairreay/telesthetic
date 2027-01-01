@@ -1,0 +1,113 @@
+namespace tele_spatial
+
+@derive(Copy)
+pub struct Placement {
+    pub edge: Edge
+    pub xy_m: Vec2
+    pub offset_ratio: f64
+    pub source: PositionSource = .Manual
+}
+
+@derive(Copy)
+pub struct LayoutSolver {
+    pub auto_position_enabled: bool
+    pub placement: Placement
+    priv pending: Option<Edge> = .None
+}
+
+pub struct Observation {
+    pub range: TwrResult = TwrResult {}
+    pub bearing: AoaResult = AoaResult {}
+    pub motion: Option<MotionCue> = .None
+    pub rssi_dbm: Option<f32> = .None
+    // A stereo baseline alone cannot distinguish front from back.
+    pub behind: bool = false
+}
+
+pub fn LayoutSolver.new(edge: Edge, xy_m: Vec2, auto_position_enabled: bool) -> LayoutSolver {
+    LayoutSolver {
+        auto_position_enabled,
+        placement: Placement { edge, xy_m, offset_ratio: 0.0 }
+    }
+}
+
+pub fn LayoutSolver.set_auto_position(mut solver: LayoutSolver, enabled: bool) {
+    if solver.auto_position_enabled != enabled { solver.pending = .None }
+    solver.auto_position_enabled = enabled
+}
+
+pub fn LayoutSolver.place_manual(mut solver: LayoutSolver, p: Placement) {
+    solver.placement = Placement { source: .Manual, ..p }
+    solver.pending = .None
+}
+
+priv fn norm(v: Vec2) -> f64 { std.f64.sqrt(v.x * v.x + v.y * v.y) }
+
+priv fn snap(v: Vec2) -> Edge {
+    if std.f64.abs(v.x) >= 0.5773502691896257 * std.f64.abs(v.y) {
+        if v.x < 0.0 { .Left } else { .Right }
+    } else if v.y < 0.0 { .Top } else { .Bottom }
+}
+
+priv fn horizontal(e: Edge) -> bool { e == .Left || e == .Right }
+
+/// Positive x points right and positive y points down the desk map.
+/// RSSI assumes -59 dBm at one metre and a path-loss exponent of two.
+pub fn LayoutSolver.observe(mut solver: LayoutSolver, obs: Observation) -> bool {
+    let old = solver.placement
+    let pending = solver.pending
+    solver.pending = .None
+    if !solver.auto_position_enabled { return false }
+    let acoustic = obs.range.valid && obs.range.confidence >= 0.1
+    let distance = obs.range.distance_m
+    if !acoustic {
+        let .Some(dbm) = obs.rssi_dbm else { return false }
+        if !std.f32.is_finite(dbm) { return false }
+        distance = clamp(std.f64.pow(10.0, (-59.0 - dbm.to_f64()) / 20.0), 0.05, 6.0)
+    }
+    if !std.f64.is_finite(distance) || distance < 0.05 || distance > 6.0 { return false }
+    let cue = obs.motion ?? MotionCue {}
+    let prior = Vec2 { x: old.xy_m.x + cue.lateral_m, y: old.xy_m.y }
+    let length = norm(prior)
+    let point = prior
+    let directed = obs.bearing.valid && obs.bearing.confidence >= 0.35
+    if directed {
+        let angle = obs.bearing.azimuth_deg * PI / 180.0
+        let sign = if obs.behind { -1.0f64 } else { 1.0f64 }
+        point = Vec2 { x: distance * std.f64.sin(angle), y: sign * distance * std.f64.cos(angle) }
+        if obs.motion is .Some(_) && length > 0.0 {
+            let weight = 0.08 / (0.08 + obs.bearing.confidence)
+            point.x += weight * (prior.x * distance / length - point.x)
+            point.y += weight * (prior.y * distance / length - point.y)
+        }
+    } else {
+        if length < 0.01 { return false }
+        point = Vec2 { x: distance * prior.x / length, y: distance * prior.y / length }
+    }
+    let delta = norm(Vec2 { x: point.x - old.xy_m.x, y: point.y - old.xy_m.y })
+    if !std.f64.is_finite(delta) || delta < 0.08 { return false }
+    let edge = snap(point)
+    if edge != old.edge {
+        if !directed { return false }
+        if horizontal(old.edge) != horizontal(edge) {
+            let angle = std.f64.abs(obs.bearing.azimuth_deg)
+            if horizontal(old.edge) && angle >= 20.0 { return false }
+            if horizontal(edge) && angle <= 40.0 { return false }
+        }
+        let confirmed = obs.motion is .Some(_) && acoustic &&
+            obs.range.confidence >= 0.75 && obs.bearing.confidence >= 0.75 && delta > 0.2
+        if !confirmed && pending != Option.Some(edge) {
+            solver.pending = .Some(edge)
+            return false
+        }
+    } else {
+        let weight = if acoustic { 0.4 + 0.4 * obs.range.confidence } else { 0.25 }
+        point.x = old.xy_m.x + weight * (point.x - old.xy_m.x)
+        point.y = old.xy_m.y + weight * (point.y - old.xy_m.y)
+    }
+    let along = if horizontal(edge) { point.y } else { point.x }
+    let offset_ratio = clamp(along / distance, -1.0, 1.0)
+    let source = if acoustic { PositionSource.Acoustic } else { PositionSource.Ble }
+    solver.placement = Placement { edge, xy_m: point, offset_ratio, source }
+    true
+}

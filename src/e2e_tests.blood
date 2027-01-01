@@ -1,0 +1,169 @@
+namespace tele_core
+
+priv fn live_config(home: str, name: str) -> AppConfig {
+    AppConfig { home_dir: home.clone(), device_name: name.clone(), headless: true,
+        enable_ble: false, enable_mdns: false, enable_relay: false }
+}
+
+priv fn pending_code(c: Coordinator) -> str {
+    if c.pairing.state is .PendingLocalConfirm { sas_code, .. } { return tele_proto.format_sas_code(sas_code) }
+    ""
+}
+
+priv fn announced(c: Coordinator, id: tele_proto.PeerId, display: u32) -> bool {
+    let .Some(p) = tele_layout.get_peer(c.layout, id.to_hex()) else { return false }
+    c.trust.is_trusted(id) && p.displays.len() == 1 && p.displays[0].id == display
+}
+
+priv fn received_sequence(c: Coordinator, id: tele_proto.PeerId, seq: u32) -> bool {
+    // A duplicate is refused only after this sequence has reached the receiver.
+    let paths = c.paths.clone()
+    !paths.accept(id, seq)
+}
+
+test "live two-daemon QUIC pairing, announcements, KVM and clipboard" {
+    provide { std.sys.Host, tele_host.HostFfi, tele_net.IrohFfi } {
+        let first = std.r#test.TempDir.with_prefix("tele-a-")?
+        defer first.close()?
+        let second = std.r#test.TempDir.with_prefix("tele-b-")?
+        defer second.close()?
+        let a = LiveDaemon.start(live_config(first.path(), "DeskA"))?
+        defer LiveDaemon.shutdown(move a)
+        let b = LiveDaemon.start(live_config(second.path(), "DeskB"))?
+        defer LiveDaemon.shutdown(move b)
+        let aid = a.coord.local_id
+        let bid = b.coord.local_id
+        // Distinct display IDs prove receipt beyond the default registration.
+        assert tele_layout.set_peer_displays(mut a.coord.layout, aid.to_hex(),
+            [tele_layout.DisplayRect { id: 101, width: 1920, height: 1080, x: 0, y: 0 }])
+        assert tele_layout.set_peer_displays(mut b.coord.layout, bid.to_hex(),
+            [tele_layout.DisplayRect { id: 202, width: 1920, height: 1080, x: 0, y: 0 }])
+        let ticket = a.command("ticket", 0)
+        assert b.command("pair $ticket DeskA", 0) == aid.to_hex()
+        for _ in 0..500 {
+            assert a.step(10) && b.step(10)
+            if pending_code(a.coord) != "" && pending_code(b.coord) != "" { break }
+        }
+        let sas = pending_code(a.coord)
+        assert sas.len() == 6 && sas == pending_code(b.coord)
+        let now = std.sys.Clock.now() / 1000
+        assert a.command("accept $sas", now) == "ok"
+        assert b.command("accept $sas", now) == "ok"
+        for _ in 0..500 {
+            assert a.step(10) && b.step(10)
+            if announced(a.coord, bid, 202) && announced(b.coord, aid, 101) { break }
+        }
+        assert announced(a.coord, bid, 202) && announced(b.coord, aid, 101)
+        cross_right(mut a.coord)
+        assert a.coord.owner == KvmOwner.RemoteControlling { peer_id: bid }
+        a.coord.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_KEY,
+            code: 42, value: 1, timestamp_us: std.sys.Clock.now() / 1000 })
+        let key_seq = a.coord.seq
+        for _ in 0..250 {
+            assert a.step(10) && b.step(10)
+            if b.coord.owner != .Local && received_sequence(b.coord, aid, key_seq) { break }
+        }
+        assert b.coord.owner == KvmOwner.ReceivingRemote { peer_id: aid }
+        assert received_sequence(b.coord, aid, key_seq)
+        let data = std.bytes.of_str("hello-over-iroh-quic")
+        a.coord.on_clipboard_snapshot(tele_host.ClipboardSnapshot {
+            meta: tele_host.TeleHostClipMeta { format: 1 }, data: data.clone() })
+        for _ in 0..250 {
+            assert a.step(10) && b.step(10)
+            if b.coord.clipboard.committed_version().is_some() { break }
+        }
+        assert b.host.clipboard_read()?.data == data
+        let status = std.json.decode<std.json.Value>(a.command("status", now))?
+        assert label(status, "local_id") == aid.to_hex()
+        assert std.sys.Fs.exists("${first.path()}/state.json")?
+        assert a.command("quit", now) == "ok"
+    }
+}
+
+test "teleport adapts tile video, maps proxy input, restores on drag back and disconnect" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    assert b.snap_peer_edge(a.local_id.to_hex(), .Left, 0)
+    deliver(mut b, mut a, 8)
+    let host = tele_host.SimHost.new()
+    let remote = tele_host.SimHost.new()
+    let drag = tele_host.ActiveDragWindow { title: "Editor", window: tele_host.TeleHostWindowInfo {
+        window_id: 17, width: 64, height: 48, x: 30, y: 40 } }
+    a.drag = .Some(drag.clone())
+    cross_right(mut a)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.parked.contains(17) && host.streams[0].is_window
+    deliver(mut a, mut b, 12)
+    execute_sim_host_ops(mut b, mut remote)
+    let sid = b.viewers.keys_view()[0]
+    let viewer = remote.viewers[0].id
+    assert remote.viewers[0].borderless
+    let rgba = Vec.filled<u8>(64 * 48 * 4, 88)
+    a.on_frame(sid, tele_host.TeleHostFrameMeta { width: 64, height: 48, pts_us: 20,
+        codec: tele_host.TELE_CODEC_TILE_NEON, is_keyframe: 1 }, rgba, 20)
+    deliver(mut a, mut b, 30)
+    b.tick(30000)
+    execute_sim_host_ops(mut b, mut remote)
+    assert remote.viewers[0].rgba[0].bytes == rgba
+    b.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_ABS,
+        target_id: viewer, x: 12, y: 15, timestamp_us: 30001 })
+    deliver(mut b, mut a, 31000)
+    let adapted = false
+    for op in a.host_ops {
+        if op is .Reconfigure { rate, fps, .. } { adapted = rate > 0 && fps > 0 }
+    }
+    assert adapted
+    execute_sim_host_ops(mut a, mut host)
+    assert host.injected[0].x == 42 && host.injected[0].y == 55
+    b.on_local_input(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_WINDOW_DRAG,
+        target_id: viewer, x: 0, y: 200, dx: -5, timestamp_us: 32000 })
+    let ended = false
+    for op in b.net_ops {
+        if op is .Control { msg, .. } {
+            if msg is .WindowTeleportEnd { session_id, restore } { ended = restore && session_id == sid }
+        }
+    }
+    assert ended
+    deliver(mut b, mut a, 33000)
+    execute_sim_host_ops(mut a, mut host)
+    execute_sim_host_ops(mut b, mut remote)
+    assert host.parked.is_empty() && host.streams.is_empty() && remote.viewers.is_empty()
+    a.reclaim(true)
+    a.drag = .Some(drag)
+    cross_right(mut a)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.parked.contains(17)
+    a.disconnect(b.local_id, 34000)
+    execute_sim_host_ops(mut a, mut host)
+    assert host.parked.is_empty() && host.streams.is_empty()
+}
+
+test "offline commands restore layout and persist lock, auto positioning and revocation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tele-offline-")?
+        defer dir.close()?
+        let home = dir.path()
+        let a = device(1)
+        let b = device(2)
+        pair_devices(mut a, mut b)
+        a.config.home_dir = home.clone()
+        save_config(a.config)?
+        save_layout(home, a.layout)?
+        save_trust(home, a.trust)?
+        let key = b.local_id.to_hex()
+        let state = std.json.decode<std.json.Value>(status_cli(home, true))?
+        assert label(state, "local_id") == a.local_id.to_hex()
+        assert command_cli(home, "layout snap $key bottom -20") == "ok"
+        let locked = offline(home)?
+        assert !locked.automatic(b.local_id)
+        if tele_layout.get_peer(locked.layout, key) is .Some(n) {
+            assert n.pos_x == -20 && n.pos_y == 1080
+        } else { assert false }
+        assert command_cli(home, "auto-position $key on") == "ok"
+        assert offline(home)?.automatic(b.local_id)
+        assert command_cli(home, "revoke $key") == "ok"
+        assert !load_trust(home)?.is_trusted(b.local_id)
+        assert tele_layout.get_peer(offline(home)?.layout, key).is_none()
+    }
+}

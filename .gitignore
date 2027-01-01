@@ -1,0 +1,17 @@
+# Blood build & caches
+.blood/
+.build/
+.toolchain/
+target/
+deps/iroh_bridge/target/
+deps/iroh_bridge/lib/
+libs/net/vendor/
+*.a
+*.o
+*.dylib
+*.so
+*.dSYM/
+.DS_Store
+.work/
+__pycache__/
+*.pyc

@@ -1,0 +1,273 @@
+namespace tele_spatial
+
+@derive(Copy)
+priv struct Complex { priv re: f64 = 0.0, priv im: f64 = 0.0 }
+
+priv fn power(z: Complex) -> f64 { z.re * z.re + z.im * z.im }
+
+priv fn product(a: Complex, b: Complex) -> Complex {
+    Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+priv fn fft(mut data: Vec<Complex>, inverse: bool) {
+    let n = data.len()
+    let j = 0u64
+    for i in 1u64..n {
+        let bit = n / 2
+        while j >= bit {
+            j -= bit
+            bit /= 2
+        }
+        j += bit
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+    let width = 2u64
+    while width <= n {
+        let angle = (if inverse { 2.0 } else { -2.0 }) * PI / width.to_f64()
+        let step = Complex { re: std.f64.cos(angle), im: std.f64.sin(angle) }
+        let half = width / 2
+        for block in 0u64..(n / width) {
+            let w = Complex { re: 1.0 }
+            for k in 0u64..half {
+                let i = block * width + k
+                let a = data[i]
+                let b = product(data[i + half], w)
+                data[i] = Complex { re: a.re + b.re, im: a.im + b.im }
+                data[i + half] = Complex { re: a.re - b.re, im: a.im - b.im }
+                w = product(w, step)
+            }
+        }
+        width *= 2
+    }
+    if inverse {
+        for z in mut data {
+            z.re /= n.to_f64()
+            z.im /= n.to_f64()
+        }
+    }
+}
+
+priv fn hann(i: u64, last: u64) -> f64 {
+    if i == 0 || i == last { return 0.0 }
+    0.5 - 0.5 * std.f64.cos(2.0 * PI * i.to_f64() / last.to_f64())
+}
+
+/// Sixteen slots per scheduling round, alternating sweep direction.
+pub fn generate_chirp(peer_slot: u32, sample_rate: u32, duration_ms: u32, gain: f32) -> Vec<f32> {
+    let n = sample_rate.to_u64() * duration_ms.to_u64() / 1000
+    if n < 3 || sample_rate < 43000 || gain <= 0.0 || !std.f32.is_finite(gain) { return [] }
+    let amplitude = clamp(gain.to_f64(), 0.0, 1.0)
+    let offset = ((peer_slot / 2) % 8).to_f64() * 80.0
+    let lo = CHIRP_MIN_HZ + 70.0 + offset
+    let hi = CHIRP_MAX_HZ - 630.0 + offset
+    let down = peer_slot % 2 == 1
+    let start = if down { hi } else { lo }
+    let span = if down { lo - hi } else { hi - lo }
+    let samples = Vec.with_capacity<f32>(n)
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let t = i.to_f64() / sample_rate.to_f64()
+        let f = start + 0.5 * span * i.to_f64() / (n - 1).to_f64()
+        let x = (hann(i, n - 1) * std.f64.sin(2.0 * PI * f * t) * amplitude).to_f32()
+        samples.push(x)
+        sum += x.to_f64()
+    }
+    let bias = 2.0 * sum / (n - 1).to_f64()
+    for i in 0u64..n {
+        samples[i] = (samples[i].to_f64() - bias * hann(i, n - 1)).to_f32()
+    }
+    samples
+}
+
+priv fn spectrum(x: [f32], n: u64) -> Vec<Complex> {
+    let bins = Vec.filled(n, Complex {})
+    for i in 0u64..x.len() {
+        bins[i].re = x[i].to_f64()
+    }
+    fft(mut bins, false)
+    bins
+}
+
+priv struct Correlation {
+    priv samples: Vec<Complex> = []
+    priv active_bins: u64 = 0
+}
+
+// X conjugate(Y) peaks at delay X minus delay Y. Keep positive bins at
+// their original indices when padding so the inverse samples time more finely.
+priv fn correlate(x: [f32], y: [f32], rate: u32, stereo: bool) -> Correlation {
+    let n = 2u64
+    while n < x.len() + y.len() { n *= 2 }
+    let a = spectrum(x, n)
+    let b = spectrum(y, n)
+    let factor = if stereo { 4u64 } else { 1u64 }
+    let z = Vec.filled(n * factor, Complex {})
+    let band = if stereo { 2000.0f64 } else { 2500.0f64 }
+    let active_bins = 0u64
+    let peak = 0.0f64
+    for k in 1u64..(n / 2) {
+        let hz = k.to_f64() * rate.to_f64() / n.to_f64()
+        if std.f64.abs(hz - 20000.0) <= band {
+            active_bins += 1
+            let v = product(a[k], Complex { re: b[k].re, im: -b[k].im })
+            z[k] = v
+            if power(v) > peak { peak = power(v) }
+        }
+    }
+    if peak <= 0.0 || !std.f64.is_finite(peak) { return Correlation {} }
+    for k in 1u64..(n / 2) {
+        let scale = if stereo { 8.0 / std.f64.sqrt(power(z[k]) + peak * 0.0001) } else { 2.0 }
+        z[k] = Complex { re: z[k].re * scale, im: z[k].im * scale }
+    }
+    fft(mut z, true)
+    Correlation { samples: move z, active_bins }
+}
+
+priv fn level(z: Complex, coherent: bool) -> f64 {
+    if coherent { z.re } else { std.f64.sqrt(power(z)) }
+}
+
+priv fn refine(z: [Complex], i: u64, coherent: bool) -> f64 {
+    let a = level(z[(i + z.len() - 1) % z.len()], coherent)
+    let b = level(z[i], coherent)
+    let c = level(z[(i + 1) % z.len()], coherent)
+    let curvature = 2.0 * b - a - c
+    if curvature <= 0.0 { return 0.0 }
+    clamp(0.5 * (c - a) / curvature, -0.5, 0.5)
+}
+
+@derive(Copy)
+pub struct DetectionResult {
+    pub valid: bool = false
+    pub sample_index: f64 = 0.0
+    pub snr_db: f32 = 0.0
+}
+
+/// Mono input and reference are both sampled at 48 kHz.
+pub fn matched_filter_detect(rx_mono: [f32], reference_chirp: [f32]) -> DetectionResult {
+    matched_filter_detect_at(rx_mono, reference_chirp, DEFAULT_SAMPLE_RATE_HZ)
+}
+
+pub fn matched_filter_detect_at(rx_mono: [f32], reference_chirp: [f32], sample_rate: u32) -> DetectionResult {
+    if sample_rate < 43000 || reference_chirp.len() < 8 || rx_mono.len() < reference_chirp.len() { return DetectionResult {} }
+    let result = correlate(rx_mono, reference_chirp, sample_rate, false)
+    let z = result.samples
+    if z.is_empty() { return DetectionResult {} }
+    let last = rx_mono.len() - reference_chirp.len()
+    let best = 0u64
+    for i in 0u64..=last {
+        if power(z[i]) > power(z[best]) { best = i }
+    }
+    let noise = 0.0f64
+    let count = 0u64
+    // Include partially overlapping lags for short recording buffers.
+    for i in 0u64..z.len() {
+        let delta = (i + z.len() - best) % z.len()
+        if delta > 64 && delta + 64 < z.len() && (i < rx_mono.len() || i + reference_chirp.len() > z.len()) {
+            noise += power(z[i])
+            count += 1
+        }
+    }
+    let peak = power(z[best])
+    if count == 0 || peak <= 0.0 { return DetectionResult {} }
+    let ratio = peak / (noise / count.to_f64() + peak * 1e-15)
+    let snr_db = (10.0 * std.f64.log10(ratio)).to_f32()
+    let sample_index = clamp(best.to_f64() + refine(z, best, false), 0.0, last.to_f64())
+    DetectionResult { valid: snr_db >= 12.0, sample_index, snr_db }
+}
+
+@derive(Copy)
+pub struct TwrResult {
+    pub valid: bool = false
+    pub distance_m: f64 = 0.0
+    pub confidence: f64 = 0.0
+}
+
+pub fn compute_twr_distance_m(t_rx_aa_s: f64, t_rx_ba_s: f64, t_rx_bb_s: f64, t_rx_ab_s: f64,
+    mic_speaker_offset_m: f64, snr_a_db: f32, snr_b_db: f32) -> TwrResult {
+    let elapsed = (t_rx_ab_s - t_rx_aa_s) - (t_rx_bb_s - t_rx_ba_s)
+    let distance_m = 0.5 * SPEED_OF_SOUND_MPS * elapsed + mic_speaker_offset_m
+    if !std.f64.is_finite(distance_m) || distance_m < 0.05 || distance_m > 6.0 ||
+        !std.f32.is_finite(snr_a_db) || !std.f32.is_finite(snr_b_db) {
+        return TwrResult {}
+    }
+    let weakest = if snr_a_db < snr_b_db { snr_a_db } else { snr_b_db }
+    if weakest < 12.0 { return TwrResult {} }
+    TwrResult { valid: true, distance_m, confidence: clamp((weakest.to_f64() - 10.0) / 20.0, 0.0, 1.0) }
+}
+
+pub fn compute_twr_from_samples(aa: f64, ba: f64, bb: f64, ab: f64, sample_rate: u32,
+    offset_m: f64, snr_a_db: f32, snr_b_db: f32) -> TwrResult {
+    if sample_rate == 0 { return TwrResult {} }
+    let hz = sample_rate.to_f64()
+    compute_twr_distance_m(aa / hz, ba / hz, bb / hz, ab / hz, offset_m, snr_a_db, snr_b_db)
+}
+
+@derive(Copy)
+pub struct AoaResult {
+    pub valid: bool = false
+    pub azimuth_deg: f64 = 0.0
+    pub delay_samples: f64 = 0.0
+    pub confidence: f64 = 0.0
+}
+
+pub fn estimate_stereo_azimuth_deg(stereo_interleaved: [f32], sample_rate: u32, mic_spacing_m: f64) -> AoaResult {
+    let n = stereo_interleaved.len() / 2
+    let limit = mic_spacing_m * sample_rate.to_f64() / SPEED_OF_SOUND_MPS
+    if n < 16 || n * 2 != stereo_interleaved.len() || sample_rate < 44000 ||
+        !std.f64.is_finite(limit) || limit <= 0.0 || limit >= n.to_f64() {
+        return AoaResult {}
+    }
+    let left = [stereo_interleaved[2 * i] for i in 0u64..n]
+    let right = [stereo_interleaved[2 * i + 1] for i in 0u64..n]
+    // Taper the capture boundaries before zero padding. Abruptly cutting
+    // audible tones leaks common phase into the ultrasonic bins.
+    let ramp = if n < 64 { n / 2 } else { 32u64 }
+    for i in 0u64..ramp {
+        let w = hann(i, 2 * ramp).to_f32()
+        let j = n - 1 - i
+        left[i] *= w
+        right[i] *= w
+        left[j] *= w
+        right[j] *= w
+    }
+    let result = correlate(left, right, sample_rate, true)
+    let z = result.samples
+    if z.is_empty() { return AoaResult {} }
+    let radius = std.f64.ceil(limit * 4.0).to_u64()
+    if radius >= z.len() / 2 { radius = z.len() / 2 - 1 }
+    let best = 0u64
+    for i in 0u64..=(2 * radius) {
+        let k = (i + z.len() - radius) % z.len()
+        if power(z[k]) > power(z[best]) { best = k }
+    }
+    // Stay within one carrier lobe around the envelope maximum.
+    let carrier = best
+    for i in 0u64..=6u64 {
+        let k = (best + z.len() + i - 3) % z.len()
+        if z[k].re > z[carrier].re { carrier = k }
+    }
+    let envelope = signed_lag(z.len(), best) + refine(z, best, false)
+    let phase = signed_lag(z.len(), carrier) + refine(z, carrier, true)
+    let aligned = std.f64.abs(phase - envelope) <= 2.6
+    let lag = if aligned { phase } else { envelope }
+    let delay_samples = clamp(lag / 4.0, -limit, limit)
+    let azimuth_deg = std.f64.asin(delay_samples / limit) * 180.0 / PI
+    let energy = 0.0f64
+    for v in z { energy += power(v) }
+    if energy <= 0.0 { return AoaResult {} }
+    let papr = power(z[best]) * z.len().to_f64() / energy
+    if papr < 12.0 { return AoaResult {} }
+    // A perfectly phase-aligned band has PAPR equal to its bin count.
+    let coherence = papr / result.active_bins.to_f64()
+    let confidence = std.f64.sqrt(clamp(coherence, 0.0, 1.0))
+    AoaResult { valid: confidence >= 0.25, azimuth_deg, delay_samples, confidence }
+}
+
+priv fn signed_lag(n: u64, k: u64) -> f64 {
+    if k > n / 2 { k.to_f64() - n.to_f64() } else { k.to_f64() }
+}

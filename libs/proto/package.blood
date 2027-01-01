@@ -1,0 +1,4 @@
+Package {
+    name: "tele_proto"
+    caps: []
+}

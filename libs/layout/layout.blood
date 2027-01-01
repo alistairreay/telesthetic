@@ -1,0 +1,446 @@
+namespace tele_layout
+
+pub fn version() -> u32 { 1 }
+
+pub const EDGE_MASK_NONE: u8 = 0
+pub const EDGE_MASK_LEFT: u8 = 1
+pub const EDGE_MASK_RIGHT: u8 = 2
+pub const EDGE_MASK_TOP: u8 = 4
+pub const EDGE_MASK_BOTTOM: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Edge { Left, Right, Top, Bottom }
+
+pub fn Edge.opposite(e: Edge) -> Edge {
+    match e {
+        .Left => .Right,
+        .Right => .Left,
+        .Top => .Bottom,
+        .Bottom => .Top,
+    }
+}
+
+pub fn Edge.to_u8(e: Edge) -> u8 {
+    match e {
+        .Left => 0,
+        .Right => 1,
+        .Top => 2,
+        .Bottom => 3,
+    }
+}
+
+pub fn Edge.bit(e: Edge) -> u8 {
+    match e {
+        .Left => EDGE_MASK_LEFT,
+        .Right => EDGE_MASK_RIGHT,
+        .Top => EDGE_MASK_TOP,
+        .Bottom => EDGE_MASK_BOTTOM,
+    }
+}
+
+pub fn Edge.as_str(e: Edge) -> str {
+    match e {
+        .Left => "left",
+        .Right => "right",
+        .Top => "top",
+        .Bottom => "bottom",
+    }
+}
+
+pub fn Edge.from_u8(v: u8) -> Option<Edge> {
+    match v {
+        0 => .Some(.Left),
+        1 => .Some(.Right),
+        2 => .Some(.Top),
+        3 => .Some(.Bottom),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayRect {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_milli: u32 = 1000,
+    pub refresh_mhz: u32 = 60000,
+    pub is_virtual: bool = false,
+}
+
+priv fn scale(s: u32) -> i64 {
+    if s == 0 { 1000 } else { s.to_i64() }
+}
+
+priv fn narrow(v: i64) -> i32 {
+    std.num.clamp<i64>(v, -2147483648, 2147483647).to_i32()
+}
+
+pub fn DisplayRect.effective_scale_milli(d: DisplayRect) -> u32 { scale(d.scale_milli).to_u32() }
+pub fn DisplayRect.logical_x(d: DisplayRect) -> i32 { scale_to_logical(d.x, d.scale_milli) }
+pub fn DisplayRect.logical_y(d: DisplayRect) -> i32 { scale_to_logical(d.y, d.scale_milli) }
+
+priv fn extent(size: u32, dpi: u32) -> i32 {
+    if size == 0 { return 0 }
+    let s = scale(dpi)
+    std.num.max<i32>(1, narrow((size.to_i64() * 1000 + s / 2) / s))
+}
+
+pub fn DisplayRect.logical_width(d: DisplayRect) -> i32 { extent(d.width, d.scale_milli) }
+pub fn DisplayRect.logical_height(d: DisplayRect) -> i32 { extent(d.height, d.scale_milli) }
+
+pub fn DisplayRect.contains_native(d: DisplayRect, px: i32, py: i32) -> bool {
+    px >= d.x && py >= d.y &&
+        px.to_i64() - d.x.to_i64() < d.width.to_i64() &&
+        py.to_i64() - d.y.to_i64() < d.height.to_i64()
+}
+
+/// Half-open logical bounds. Peer positions translate the native desktop origin.
+@derive(Copy, Eq, Show)
+pub struct LogicalBounds {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+}
+
+pub fn LogicalBounds.width(b: LogicalBounds) -> i32 { std.num.max<i32>(0, b.max_x.saturating_sub(b.min_x)) }
+pub fn LogicalBounds.height(b: LogicalBounds) -> i32 { std.num.max<i32>(0, b.max_y.saturating_sub(b.min_y)) }
+pub fn LogicalBounds.is_empty(b: LogicalBounds) -> bool { b.min_x >= b.max_x || b.min_y >= b.max_y }
+
+@derive(Eq, Show)
+pub struct PeerNode {
+    pub peer_key: str,
+    pub name: str,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub displays: Vec<DisplayRect>,
+    pub auto_position: bool = true,
+    pub manual_locked: bool = false,
+    pub away_from_desk: bool = false,
+    pub online: bool = true,
+    pub pinned_away: bool = false,
+}
+
+priv fn display_bounds(d: DisplayRect, ox: i32, oy: i32) -> LogicalBounds {
+    let x = ox.saturating_add(d.logical_x())
+    let y = oy.saturating_add(d.logical_y())
+    LogicalBounds { min_x: x, min_y: y, max_x: x.saturating_add(d.logical_width()), max_y: y.saturating_add(d.logical_height()) }
+}
+
+pub fn local_logical_bounds(n: PeerNode) -> LogicalBounds {
+    let b = LogicalBounds { min_x: 0, min_y: 0, max_x: 0, max_y: 0 }
+    for d in n.displays {
+        let r = display_bounds(d, 0, 0)
+        if r.is_empty() { continue }
+        if b.is_empty() { b = r } else {
+            b.min_x = std.num.min(b.min_x, r.min_x)
+            b.min_y = std.num.min(b.min_y, r.min_y)
+            b.max_x = std.num.max(b.max_x, r.max_x)
+            b.max_y = std.num.max(b.max_y, r.max_y)
+        }
+    }
+    b
+}
+
+pub fn canvas_bounds(n: PeerNode) -> LogicalBounds {
+    let b = local_logical_bounds(n)
+    LogicalBounds {
+        min_x: b.min_x.saturating_add(n.pos_x), max_x: b.max_x.saturating_add(n.pos_x),
+        min_y: b.min_y.saturating_add(n.pos_y), max_y: b.max_y.saturating_add(n.pos_y),
+    }
+}
+
+pub fn is_on_desk(n: PeerNode) -> bool { n.online && !n.away_from_desk }
+
+@derive(Eq, Show)
+pub struct AwayDisplayTarget {
+    pub peer_key: str,
+    pub name: str,
+    pub online: bool,
+    pub pinned: bool,
+    pub away_from_desk: bool,
+    pub recommended_width: u32,
+    pub recommended_height: u32,
+    pub recommended_scale_milli: u32,
+    pub recommended_fps: u16,
+    pub physical_display_count: u32,
+}
+
+@derive(Eq, Show)
+pub struct LayoutCanvas {
+    pub local_peer_key: str,
+    pub peers: Vec<PeerNode>,
+    pub generation: u64 = 0,
+}
+
+pub fn LayoutCanvas.new(local_peer_key: str) -> LayoutCanvas {
+    LayoutCanvas { local_peer_key: local_peer_key.clone(), peers: Vec.new<PeerNode>() }
+}
+
+priv fn lookup(c: LayoutCanvas, key: str) -> Option<view PeerNode> {
+    for n in c.peers {
+        if n.peer_key == key { return .Some(n) }
+    }
+    .None
+}
+
+pub fn get_peer(c: LayoutCanvas, peer_key: str) -> Option<PeerNode> {
+    let .Some(n) = lookup(c, peer_key) else { return .None }
+    .Some(n.to_owned())
+}
+
+pub fn peer_count(c: LayoutCanvas) -> u64 { c.peers.len() }
+
+pub fn upsert_peer(mut c: LayoutCanvas, move peer: PeerNode) -> bool {
+    c.generation += 1
+    for n in mut c.peers {
+        if n.peer_key == peer.peer_key {
+            n = move peer
+            return true
+        }
+    }
+    c.peers.push(move peer)
+    true
+}
+
+pub fn remove_peer(mut c: LayoutCanvas, peer_key: str) -> bool {
+    for i in 0..c.peers.len() {
+        if c.peers[i].peer_key == peer_key {
+            let _ = c.peers.try_remove(i)
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_peer_online(mut c: LayoutCanvas, peer_key: str, online: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.online = online
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_peer_away(mut c: LayoutCanvas, peer_key: str, away: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.away_from_desk = away
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_peer_pinned_away(mut c: LayoutCanvas, peer_key: str, pinned: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.pinned_away = pinned
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_peer_displays(mut c: LayoutCanvas, peer_key: str, move displays: Vec<DisplayRect>) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.displays = move displays
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_manual_locked(mut c: LayoutCanvas, peer_key: str, locked: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.manual_locked = locked
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_auto_position(mut c: LayoutCanvas, peer_key: str, enabled: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.auto_position = enabled
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn set_manual_position(mut c: LayoutCanvas, peer_key: str, pos_x: i32, pos_y: i32, lock: bool) -> bool {
+    for n in mut c.peers {
+        if n.peer_key == peer_key {
+            n.pos_x = pos_x
+            n.pos_y = pos_y
+            n.manual_locked = lock
+            c.generation += 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn snap_peer_to_edge(mut c: LayoutCanvas, peer_key: str, anchor_key: str, edge: Edge, offset_px: i32) -> bool {
+    if peer_key == anchor_key { return false }
+    let .Some(peer) = lookup(c, peer_key) else { return false }
+    let .Some(anchor) = lookup(c, anchor_key) else { return false }
+    let a = canvas_bounds(anchor)
+    let b = local_logical_bounds(peer)
+    if a.is_empty() || b.is_empty() { return false }
+    let x = match edge {
+        .Left => a.min_x.saturating_sub(b.max_x),
+        .Right => a.max_x.saturating_sub(b.min_x),
+        _ => narrow(a.min_x.to_i64() + offset_px.to_i64() - b.min_x.to_i64()),
+    }
+    let y = match edge {
+        .Top => a.min_y.saturating_sub(b.max_y),
+        .Bottom => a.max_y.saturating_sub(b.min_y),
+        _ => narrow(a.min_y.to_i64() + offset_px.to_i64() - b.min_y.to_i64()),
+    }
+    let locked = peer.manual_locked
+    set_manual_position(mut c, peer_key, x, y, locked)
+}
+
+priv fn accepts_spatial(c: LayoutCanvas, key: str) -> bool {
+    let .Some(n) = lookup(c, key) else { return false }
+    key != c.local_peer_key && n.auto_position && !n.manual_locked
+}
+
+pub fn apply_spatial_update(mut c: LayoutCanvas, peer_key: str, anchor_key: str, edge: Edge, offset_px: i32) -> bool {
+    if !accepts_spatial(c, peer_key) { return false }
+    snap_peer_to_edge(mut c, peer_key, anchor_key, edge, offset_px)
+}
+
+pub fn apply_spatial_position(mut c: LayoutCanvas, peer_key: str, pos_x: i32, pos_y: i32) -> bool {
+    if !accepts_spatial(c, peer_key) { return false }
+    set_manual_position(mut c, peer_key, pos_x, pos_y, false)
+}
+
+priv fn overlaps(lo: i32, hi: i32, start: i32, end: i32) -> bool {
+    lo < end && start < hi
+}
+
+pub fn magnetic_snap_position(c: LayoutCanvas, peer_key: str, raw_x: i32, raw_y: i32, snap_radius_px: i32) -> (i32, i32) {
+    let .Some(n) = lookup(c, peer_key) else { return (raw_x, raw_y) }
+    let b = local_logical_bounds(n)
+    if b.is_empty() { return (raw_x, raw_y) }
+    let best = snap_radius_px.to_i64() + 1
+    let result = (raw_x, raw_y)
+    for other in c.peers {
+        if other.peer_key == peer_key || !is_on_desk(other) { continue }
+        let a = canvas_bounds(other)
+        if a.is_empty() { continue }
+        if overlaps(a.min_y, a.max_y, raw_y.saturating_add(b.min_y), raw_y.saturating_add(b.max_y)) {
+            for x in [a.min_x.saturating_sub(b.max_x), a.max_x.saturating_sub(b.min_x)] {
+                let distance = (x.to_i64() - raw_x.to_i64()).abs()
+                if distance < best {
+                    result = (x, raw_y)
+                    best = distance
+                }
+            }
+        }
+        if overlaps(a.min_x, a.max_x, raw_x.saturating_add(b.min_x), raw_x.saturating_add(b.max_x)) {
+            for y in [a.min_y.saturating_sub(b.max_y), a.max_y.saturating_sub(b.min_y)] {
+                let distance = (y.to_i64() - raw_y.to_i64()).abs()
+                if distance < best {
+                    result = (raw_x, y)
+                    best = distance
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn contact(a: LogicalBounds, b: LogicalBounds) -> Option<Edge> {
+    if a.is_empty() || b.is_empty() { return .None }
+    if overlaps(a.min_y, a.max_y, b.min_y, b.max_y) {
+        if a.min_x == b.max_x { return .Some(.Left) }
+        if a.max_x == b.min_x { return .Some(.Right) }
+    }
+    if overlaps(a.min_x, a.max_x, b.min_x, b.max_x) {
+        if a.min_y == b.max_y { return .Some(.Top) }
+        if a.max_y == b.min_y { return .Some(.Bottom) }
+    }
+    .None
+}
+
+pub fn barrier_edge_mask(c: LayoutCanvas, peer_key: str) -> u8 {
+    let .Some(n) = lookup(c, peer_key) else { return EDGE_MASK_NONE }
+    if !is_on_desk(n) { return EDGE_MASK_NONE }
+    let mask = EDGE_MASK_NONE
+    for other in c.peers {
+        if other.peer_key == peer_key || !is_on_desk(other) { continue }
+        for d in n.displays {
+            let a = display_bounds(d, n.pos_x, n.pos_y)
+            for dst in other.displays {
+                if contact(a, display_bounds(dst, other.pos_x, other.pos_y)) is .Some(edge) {
+                    mask = mask | edge.bit()
+                }
+            }
+        }
+    }
+    mask
+}
+
+pub fn local_barrier_edge_mask(c: LayoutCanvas) -> u8 {
+    barrier_edge_mask(c, c.local_peer_key)
+}
+
+priv fn even(v: u32) -> u32 { std.num.max<u32>(2, v - v % 2) }
+
+pub fn away_display_targets(c: LayoutCanvas, local_viewport_w: u32, local_viewport_h: u32, local_scale_milli: u32) -> Vec<AwayDisplayTarget> {
+    let w = local_viewport_w
+    let h = local_viewport_h
+    let dpi = local_scale_milli
+    let fps: u16 = 60
+    if lookup(c, c.local_peer_key) is .Some(local) {
+        for d in local.displays {
+            if d.is_virtual || d.width == 0 || d.height == 0 { continue }
+            if w == 0 || h == 0 {
+                w = d.width
+                h = d.height
+            }
+            if dpi == 0 { dpi = d.effective_scale_milli() }
+            if d.refresh_mhz >= 1000 {
+                fps = std.num.clamp<u32>(d.refresh_mhz.saturating_add(500) / 1000, 30, 120).to_u16()
+            }
+            break
+        }
+    }
+    if w == 0 || h == 0 {
+        w = 1920
+        h = 1080
+    }
+    let out = Vec.new<AwayDisplayTarget>()
+    for n in c.peers {
+        if n.peer_key == c.local_peer_key || !(n.away_from_desk || n.pinned_away) { continue }
+        let count: u32 = 0
+        for d in n.displays {
+            if !d.is_virtual { count += 1 }
+        }
+        out.push(AwayDisplayTarget {
+            peer_key: n.peer_key.clone(), name: n.name.clone(),
+            online: n.online, pinned: n.pinned_away, away_from_desk: n.away_from_desk,
+            recommended_width: even(w), recommended_height: even(h),
+            recommended_scale_milli: scale(dpi).to_u32(), recommended_fps: fps,
+            physical_display_count: count,
+        })
+    }
+    out
+}

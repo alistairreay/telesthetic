@@ -1,0 +1,221 @@
+namespace tele_proto
+
+priv fn check_slice(idx: u16, count: u16) fails { ProtoError } {
+    if idx >= count { fail ProtoError.InvalidField { code: DATAGRAM_VIDEO_SLICE } }
+}
+
+@derive(Eq, Show)
+pub enum DatagramPayload {
+    PointerMotion { dx: i32, dy: i32, seq_dup: u8 },
+    PointerAbs { x: i32, y: i32, display_id: u32 },
+    MouseButton { button: u16, pressed: bool },
+    Scroll { dx_256: i32, dy_256: i32, smooth: bool },
+    Key { scancode: u32, pressed: bool, modifiers: u32 },
+    TrackpadGesture { kind: u8, phase: u8, dx: i32, dy: i32, scale_milli: i32, rotation_milli: i32 },
+    VideoSlice { stream_id: u32, frame_id: u32, slice_idx: u16, slice_count: u16, codec: u8, flags: u8, pts_us: u64, payload: Vec<u8> },
+    VideoFeedback { stream_id: u32, last_frame_id: u32, loss_ppm: u32, jitter_us: u32, arrival_delta_us: i32, nack_mask: u32, want_idr: bool },
+    UltrasonicPing { round_id: u32, phase: u8, t_self_echo_us: u64, t_peer_rx_us: u64, azimuth_mdeg: i32, snr_db_x10: i32 },
+    Heartbeat { tx_us: u64, echo_us: u64, ble_rssi_dbm: i32, path_mask: u8 },
+}
+
+pub fn DatagramPayload.kind(msg: DatagramPayload) -> u8 {
+    match msg {
+        .PointerMotion { .. } => DATAGRAM_POINTER_MOTION,
+        .PointerAbs { .. } => DATAGRAM_POINTER_ABS,
+        .MouseButton { .. } => DATAGRAM_MOUSE_BUTTON,
+        .Scroll { .. } => DATAGRAM_SCROLL,
+        .Key { .. } => DATAGRAM_KEY,
+        .TrackpadGesture { .. } => DATAGRAM_TRACKPAD_GESTURE,
+        .VideoSlice { .. } => DATAGRAM_VIDEO_SLICE,
+        .VideoFeedback { .. } => DATAGRAM_VIDEO_FEEDBACK,
+        .UltrasonicPing { .. } => DATAGRAM_ULTRASONIC_PING,
+        .Heartbeat { .. } => DATAGRAM_HEARTBEAT,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Datagram {
+    pub version: u8 = PROTO_VERSION,
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub payload: DatagramPayload,
+}
+
+pub fn Datagram.new(seq: u32, timestamp_us: u64, move payload: DatagramPayload) -> Datagram {
+    Datagram { seq, timestamp_us, payload }
+}
+
+pub fn encode_datagram(msg: Datagram) -> Vec<u8> fails { ProtoError } {
+    let out = Vec.new<u8>()
+    encode_datagram_into(msg, mut out)?
+    out
+}
+
+/// Append one complete datagram, rolling back on validation failure.
+pub fn encode_datagram_into(msg: Datagram, mut out: Vec<u8>) fails { ProtoError } {
+    let start = out.len()
+    errdefer out.truncate(start)
+    if msg.version != PROTO_VERSION { fail ProtoError.UnsupportedVersion { got: msg.version } }
+    out.push(msg.version)
+    out.push(msg.payload.kind())
+    out.push_u32_be(msg.seq)
+    out.push_u64_be(msg.timestamp_us)
+    match msg.payload {
+        .PointerMotion { dx, dy, seq_dup } => {
+            push_i32_be(mut out, dx)
+            push_i32_be(mut out, dy)
+            out.push(seq_dup)
+        },
+        .PointerAbs { x, y, display_id } => {
+            push_i32_be(mut out, x)
+            push_i32_be(mut out, y)
+            out.push_u32_be(display_id)
+        },
+        .MouseButton { button, pressed } => {
+            out.push_u16_be(button)
+            push_bool(mut out, pressed)
+        },
+        .Scroll { dx_256, dy_256, smooth } => {
+            push_i32_be(mut out, dx_256)
+            push_i32_be(mut out, dy_256)
+            push_bool(mut out, smooth)
+        },
+        .Key { scancode, pressed, modifiers } => {
+            out.push_u32_be(scancode)
+            push_bool(mut out, pressed)
+            out.push_u32_be(modifiers)
+        },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } => {
+            out.push(kind)
+            out.push(phase)
+            push_i32_be(mut out, dx)
+            push_i32_be(mut out, dy)
+            push_i32_be(mut out, scale_milli)
+            push_i32_be(mut out, rotation_milli)
+        },
+        .VideoSlice { stream_id, frame_id, slice_idx, slice_count, codec, flags, pts_us, payload } => {
+            check_slice(slice_idx, slice_count)?
+            out.push_u32_be(stream_id)
+            out.push_u32_be(frame_id)
+            out.push_u16_be(slice_idx)
+            out.push_u16_be(slice_count)
+            out.push(codec)
+            out.push(flags)
+            out.push_u64_be(pts_us)
+            push_blob(mut out, payload, MAX_DATAGRAM_PAYLOAD)?
+        },
+        .VideoFeedback { stream_id, last_frame_id, loss_ppm, jitter_us, arrival_delta_us, nack_mask, want_idr } => {
+            out.push_u32_be(stream_id)
+            out.push_u32_be(last_frame_id)
+            out.push_u32_be(loss_ppm)
+            out.push_u32_be(jitter_us)
+            push_i32_be(mut out, arrival_delta_us)
+            out.push_u32_be(nack_mask)
+            push_bool(mut out, want_idr)
+        },
+        .UltrasonicPing { round_id, phase, t_self_echo_us, t_peer_rx_us, azimuth_mdeg, snr_db_x10 } => {
+            out.push_u32_be(round_id)
+            out.push(phase)
+            out.push_u64_be(t_self_echo_us)
+            out.push_u64_be(t_peer_rx_us)
+            push_i32_be(mut out, azimuth_mdeg)
+            push_i32_be(mut out, snr_db_x10)
+        },
+        .Heartbeat { tx_us, echo_us, ble_rssi_dbm, path_mask } => {
+            out.push_u64_be(tx_us)
+            out.push_u64_be(echo_us)
+            push_i32_be(mut out, ble_rssi_dbm)
+            out.push(path_mask)
+        },
+    }
+}
+
+pub fn decode_datagram(buf: [u8]) -> Datagram fails { ProtoError } {
+    let r = std.bytes.Reader.new(buf)
+    let got = read_u8(mut r)?
+    if got != PROTO_VERSION { fail ProtoError.UnsupportedVersion { got } }
+    let tag = read_u8(mut r)?
+    let seq = read_u32(mut r)?
+    let timestamp_us = read_u64(mut r)?
+    let msg: DatagramPayload = match tag {
+        DATAGRAM_POINTER_MOTION => {
+            let dx = read_i32(mut r)?
+            let dy = read_i32(mut r)?
+            let seq_dup = read_u8(mut r)?
+            .PointerMotion { dx, dy, seq_dup }
+        },
+        DATAGRAM_POINTER_ABS => {
+            let x = read_i32(mut r)?
+            let y = read_i32(mut r)?
+            let display_id = read_u32(mut r)?
+            .PointerAbs { x, y, display_id }
+        },
+        DATAGRAM_MOUSE_BUTTON => {
+            let button = read_u16(mut r)?
+            let pressed = read_bool(mut r)?
+            .MouseButton { button, pressed }
+        },
+        DATAGRAM_SCROLL => {
+            let dx_256 = read_i32(mut r)?
+            let dy_256 = read_i32(mut r)?
+            let smooth = read_bool(mut r)?
+            .Scroll { dx_256, dy_256, smooth }
+        },
+        DATAGRAM_KEY => {
+            let scancode = read_u32(mut r)?
+            let pressed = read_bool(mut r)?
+            let modifiers = read_u32(mut r)?
+            .Key { scancode, pressed, modifiers }
+        },
+        DATAGRAM_TRACKPAD_GESTURE => {
+            let kind = read_u8(mut r)?
+            let phase = read_u8(mut r)?
+            let dx = read_i32(mut r)?
+            let dy = read_i32(mut r)?
+            let scale_milli = read_i32(mut r)?
+            let rotation_milli = read_i32(mut r)?
+            .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli }
+        },
+        DATAGRAM_VIDEO_SLICE => {
+            let stream_id = read_u32(mut r)?
+            let frame_id = read_u32(mut r)?
+            let slice_idx = read_u16(mut r)?
+            let slice_count = read_u16(mut r)?
+            check_slice(slice_idx, slice_count)?
+            let codec = read_u8(mut r)?
+            let flags = read_u8(mut r)?
+            let pts_us = read_u64(mut r)?
+            let payload = read_blob(mut r, MAX_DATAGRAM_PAYLOAD)?
+            .VideoSlice { stream_id, frame_id, slice_idx, slice_count, codec, flags, pts_us, payload }
+        },
+        DATAGRAM_VIDEO_FEEDBACK => {
+            let stream_id = read_u32(mut r)?
+            let last_frame_id = read_u32(mut r)?
+            let loss_ppm = read_u32(mut r)?
+            let jitter_us = read_u32(mut r)?
+            let arrival_delta_us = read_i32(mut r)?
+            let nack_mask = read_u32(mut r)?
+            let want_idr = read_bool(mut r)?
+            .VideoFeedback { stream_id, last_frame_id, loss_ppm, jitter_us, arrival_delta_us, nack_mask, want_idr }
+        },
+        DATAGRAM_ULTRASONIC_PING => {
+            let round_id = read_u32(mut r)?
+            let phase = read_u8(mut r)?
+            let t_self_echo_us = read_u64(mut r)?
+            let t_peer_rx_us = read_u64(mut r)?
+            let azimuth_mdeg = read_i32(mut r)?
+            let snr_db_x10 = read_i32(mut r)?
+            .UltrasonicPing { round_id, phase, t_self_echo_us, t_peer_rx_us, azimuth_mdeg, snr_db_x10 }
+        },
+        DATAGRAM_HEARTBEAT => {
+            let tx_us = read_u64(mut r)?
+            let echo_us = read_u64(mut r)?
+            let ble_rssi_dbm = read_i32(mut r)?
+            let path_mask = read_u8(mut r)?
+            .Heartbeat { tx_us, echo_us, ble_rssi_dbm, path_mask }
+        },
+        _ => fail ProtoError.UnknownDatagramKind { kind: tag },
+    }
+    if r.remaining() != 0 { fail ProtoError.TrailingBytes { count: r.remaining() } }
+    Datagram.new(seq, timestamp_us, move msg)
+}

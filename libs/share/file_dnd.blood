@@ -1,0 +1,441 @@
+namespace tele_share
+
+pub const DEFAULT_CHUNK_SIZE: u32 = 65536
+pub const MIN_CHUNK_SIZE: u32 = 4096
+pub const MAX_CHUNK_SIZE: u32 = 1048576
+pub const MAX_REL_PATH_BYTES: u64 = 1024
+pub const MAX_COMPONENT_BYTES: u64 = 255
+pub const MAX_PATH_DEPTH: u64 = 32
+pub const MAX_FILES_PER_OFFER: u64 = 4096
+
+pub struct FileEntry {
+    pub rel_path: str,
+    pub size_bytes: u64,
+    pub mode: u32,
+    pub is_dir: bool,
+    pub expected_sha256: [u8; 32],
+}
+
+pub struct DragOffer {
+    pub transfer_id: u64,
+    pub peer_id: PeerId,
+    pub entries: Vec<FileEntry>,
+    pub total_bytes: u64,
+    pub chunk_size: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    Empty, TooLong, ContainsNul, ControlChar, AbsolutePath, BackslashNotAllowed,
+    DrivePrefix, EmptyComponent, DotComponent, TraversalComponent, TooDeep,
+    ComponentTooLong, InvalidRoot,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AbortReason { ChecksumMismatch, PeerDisconnected, UserCancelled, ProtocolError }
+
+@derive(Copy, Eq, Show)
+pub enum TransferError {
+    DuplicateTransferId, UnknownTransfer, EmptyOffer, TooManyFiles, InvalidChunkSize,
+    TotalBytesMismatch, TotalBytesOverflow, InvalidPath(PathError), DuplicatePath,
+    PathCollision, BudgetExceeded(BudgetError), InvalidFileIndex, DirectoryChunkRejected,
+    FileAlreadyCompleted, OutOfOrderChunk { expected: u64, got: u64 },
+    OutOfBoundsChunk { offset: u64, len: u64, file_size: u64 },
+}
+
+pub enum TransferAction {
+    CreateStagingDir { transfer_id: u64, path: str, mode: u32 },
+    WriteChunk { transfer_id: u64, file_index: u32, stage_path: str, offset: u64, data: Vec<u8> },
+    VerifyAndCommit {
+        transfer_id: u64, file_index: u32, stage_path: str, target_path: str,
+        expected_sha256: [u8; 32], actual_sha256: [u8; 32], mode: u32, is_dir: bool,
+    },
+    TransferComplete { transfer_id: u64, staging_dir: str, file_count: u32, total_bytes: u64 },
+    AbortCleanup { transfer_id: u64, staging_dir: str, reason: AbortReason },
+}
+
+pub fn sanitize_rel_path(raw: str) -> str fails { PathError } {
+    if raw.len() == 0 { fail .Empty }
+    if raw.len() > MAX_REL_PATH_BYTES { fail .TooLong }
+    let bytes: [u8] = raw
+    if bytes[0] == '/' { fail .AbsolutePath }
+    if bytes.len() >= 2 && std.text.is_ascii_alpha(bytes[0]) && bytes[1] == ':' { fail .DrivePrefix }
+    for b in bytes {
+        if b == 0 { fail .ContainsNul }
+        if b < 32 || b == 127 { fail .ControlChar }
+        if b == 92 { fail .BackslashNotAllowed }
+    }
+    let parts = std.text.split(raw, "/")
+    if parts.len() > MAX_PATH_DEPTH { fail .TooDeep }
+    for part in parts {
+        if part.len() == 0 { fail .EmptyComponent }
+        if part == "." { fail .DotComponent }
+        if part == ".." { fail .TraversalComponent }
+        if part.len() > MAX_COMPONENT_BYTES { fail .ComponentTooLong }
+    }
+    raw.clone()
+}
+
+// Roots are host-supplied absolute POSIX directories. The host must still
+// open descendants relative to the directory without following symlinks.
+priv fn root_prefix(root: str) -> str fails { PathError } {
+    if !std.text.starts_with(root, "/") { fail .InvalidRoot }
+    let bytes: [u8] = root
+    for b in bytes {
+        if b < 32 || b == 127 || b == 92 { fail .InvalidRoot }
+    }
+    for part in std.text.split(root, "/") {
+        if part == "." || part == ".." { fail .InvalidRoot }
+    }
+    if std.text.ends_with(root, "/") { return root.clone() }
+    "$root/"
+}
+
+pub fn stage_dir_for_transfer(staging_root: str, transfer_id: u64) -> str fails { PathError } {
+    let prefix = root_prefix(staging_root)?
+    "${prefix}transfer-$transfer_id"
+}
+
+pub fn stage_path(staging_root: str, transfer_id: u64, rel_path: str) -> str fails { PathError } {
+    let dir = stage_dir_for_transfer(staging_root, transfer_id)?
+    let safe = sanitize_rel_path(rel_path)?
+    "$dir/$safe"
+}
+
+pub fn target_path(target_root: str, rel_path: str) -> str fails { PathError } {
+    let prefix = root_prefix(target_root)?
+    let safe = sanitize_rel_path(rel_path)?
+    "$prefix$safe"
+}
+
+@derive(Copy)
+pub struct TransferPacer {
+    priv rate_bytes_per_sec: u64,
+    priv burst_bytes: u64,
+    priv tokens: u64,
+    priv last_refill_ms: u64,
+    priv yield_until_ms: u64 = 0,
+    priv high_priority_busy: bool = false,
+    priv thousandths: u64 = 0,
+}
+
+pub fn TransferPacer.new(rate_bytes_per_sec: u64, burst_bytes: u64, start_ms: u64) -> TransferPacer {
+    TransferPacer { rate_bytes_per_sec, burst_bytes, tokens: burst_bytes, last_refill_ms: start_ms }
+}
+
+pub fn TransferPacer.refill(mut p: TransferPacer, now_ms: u64) {
+    if now_ms <= p.last_refill_ms { return }
+    let product = std.u64.mul_wide(now_ms - p.last_refill_ms, p.rate_bytes_per_sec)
+    let (whole, fraction) = std.u64.div_rem_wide(product, 1000) ?? (std.u64.MAX, 0u64)
+    p.last_refill_ms = now_ms
+    p.thousandths += fraction
+    let added = whole.saturating_add(p.thousandths / 1000)
+    p.tokens = smaller(p.burst_bytes, p.tokens.saturating_add(added))
+    p.thousandths = if p.tokens == p.burst_bytes { 0 } else { p.thousandths % 1000 }
+}
+
+pub fn TransferPacer.notify_high_priority(mut p: TransferPacer, now_ms: u64, yield_ms: u64) {
+    p.yield_until_ms = larger(p.yield_until_ms, now_ms.saturating_add(yield_ms))
+}
+
+pub fn TransferPacer.set_high_priority_busy(mut p: TransferPacer, busy: bool) {
+    p.high_priority_busy = busy
+}
+
+pub fn TransferPacer.is_yielding(p: TransferPacer, now_ms: u64) -> bool {
+    p.high_priority_busy || now_ms < p.yield_until_ms
+}
+
+pub fn TransferPacer.available_tokens(mut p: TransferPacer, now_ms: u64) -> u64 {
+    p.refill(now_ms)
+    if p.is_yielding(now_ms) { return 0 }
+    p.tokens
+}
+
+pub fn TransferPacer.try_consume(mut p: TransferPacer, now_ms: u64, bytes: u64) -> bool {
+    if p.is_yielding(now_ms) || p.available_tokens(now_ms) < bytes { return false }
+    p.tokens -= bytes
+    true
+}
+
+pub fn TransferPacer.allowed_chunk_bytes(mut p: TransferPacer, now_ms: u64, max_chunk: u64) -> u64 {
+    smaller(p.available_tokens(now_ms), max_chunk)
+}
+
+/// MAX means no finite retry time with the current settings.
+pub fn TransferPacer.ms_until_available(mut p: TransferPacer, now_ms: u64, needed_bytes: u64) -> u64 {
+    p.refill(now_ms)
+    if p.high_priority_busy || needed_bytes > p.burst_bytes { return std.u64.MAX }
+    let delay = p.yield_until_ms.saturating_sub(now_ms)
+    if needed_bytes <= p.tokens { return delay }
+    if p.rate_bytes_per_sec == 0 { return std.u64.MAX }
+    // ceil((missing * 1000 - fraction) / rate), without narrowing the product.
+    let w = std.u64.mul_wide(needed_bytes - p.tokens - 1, 1000)
+    let extra = 1000u64 - p.thousandths
+    let carry: u64 = if w.lo > std.u64.MAX - extra { 1 } else { 0 }
+    let numerator = std.u64.Wide { hi: w.hi + carry, lo: w.lo.wrapping_add(extra) }
+    let (ms, remainder) = std.u64.div_rem_wide(numerator, p.rate_bytes_per_sec) ?? return std.u64.MAX
+    let wait = if remainder == 0 { ms } else { ms.saturating_add(1) }
+    larger(delay, wait.saturating_add(p.last_refill_ms - now_ms))
+}
+
+@derive(Copy, Eq, Show)
+pub enum PacedChunkDecision {
+    Send { transfer_id: u64, file_index: u32, offset: u64, len: u64 },
+    Yielded, Throttled { retry_after_ms: u64 }, Complete,
+}
+
+pub struct OutboundTransfer {
+    priv transfer_id: u64,
+    priv file_sizes: Vec<u64>,
+    priv chunk_size: u64,
+    priv index: u64 = 0,
+    priv offset: u64 = 0,
+}
+
+priv fn checked_chunk_size(count: u64, size: u32) -> u64 fails { TransferError } {
+    if count == 0 { fail .EmptyOffer }
+    if count > MAX_FILES_PER_OFFER { fail .TooManyFiles }
+    if size == 0 { return DEFAULT_CHUNK_SIZE.to_u64() }
+    if size < MIN_CHUNK_SIZE || size > MAX_CHUNK_SIZE { fail .InvalidChunkSize }
+    size.to_u64()
+}
+
+pub fn OutboundTransfer.new(transfer_id: u64, file_sizes: Vec<u64>, chunk_size: u32) -> OutboundTransfer fails { TransferError } {
+    let size = checked_chunk_size(file_sizes.len(), chunk_size)?
+    OutboundTransfer { transfer_id, file_sizes: file_sizes.clone(), chunk_size: size }
+}
+
+pub fn OutboundTransfer.next_chunk(mut t: OutboundTransfer, mut pacer: TransferPacer, now_ms: u64) -> PacedChunkDecision {
+    if pacer.is_yielding(now_ms) { return .Yielded }
+    while t.index < t.file_sizes.len() && t.offset == t.file_sizes[t.index] {
+        t.index += 1
+        t.offset = 0
+    }
+    if t.index == t.file_sizes.len() { return .Complete }
+    let offset = t.offset
+    let len = smaller(t.chunk_size, t.file_sizes[t.index] - offset)
+    if !pacer.try_consume(now_ms, len) {
+        return .Throttled { retry_after_ms: pacer.ms_until_available(now_ms, len) }
+    }
+    t.offset += len
+    .Send { transfer_id: t.transfer_id, file_index: t.index.to_u32(), offset, len }
+}
+
+priv struct ReceivingFile {
+    priv entry: FileEntry,
+    priv received_bytes: u64 = 0,
+    priv hasher: std.crypto.Sha256,
+}
+
+priv struct Inbound {
+    priv peer_id: PeerId,
+    priv transfer_id: u64,
+    priv staging_dir: str,
+    priv destination: str,
+    priv chunk_size: u64,
+    priv lease: BudgetLease,
+    priv files: Vec<ReceivingFile>,
+    priv remaining: u64,
+    priv directories: Vec<u32>,
+}
+
+pub struct FileTransferManager {
+    priv budget: ByteBudget,
+    priv active: Map<u64, Inbound>,
+}
+
+pub fn FileTransferManager.new() -> FileTransferManager {
+    FileTransferManager.with_budget(move ByteBudget.new())
+}
+
+pub fn FileTransferManager.with_budget(move budget: ByteBudget) -> FileTransferManager {
+    FileTransferManager { budget, active: Map.new() }
+}
+
+pub fn FileTransferManager.active_transfer_count(m: FileTransferManager) -> u64 { m.active.len() }
+pub fn FileTransferManager.has_transfer(m: FileTransferManager, transfer_id: u64) -> bool {
+    m.active.contains(transfer_id)
+}
+pub fn FileTransferManager.budget_in_flight(m: FileTransferManager) -> u64 { m.budget.in_flight_bytes() }
+pub fn FileTransferManager.budget_available(m: FileTransferManager) -> u64 { m.budget.available_bytes() }
+
+priv fn validate_entries(offer: DragOffer, limit: u64) fails { TransferError } {
+    let paths: Map<str, bool> = Map.new()
+    let total: u64 = 0
+    for entry in offer.entries {
+        let path = try { sanitize_rel_path(entry.rel_path)? } catch { err => fail .InvalidPath(err) }
+        if paths.contains(path) { fail .DuplicatePath }
+        paths.insert(move path, entry.is_dir)
+        if !entry.is_dir {
+            if entry.size_bytes > std.u64.MAX - total { fail .TotalBytesOverflow }
+            total += entry.size_bytes
+        }
+    }
+    if total != offer.total_bytes { fail .TotalBytesMismatch }
+    // Check against the complete manifest so children may precede parents.
+    for entry in offer.entries {
+        if entry.size_bytes > limit {
+            fail .BudgetExceeded(.ItemTooLarge { requested: entry.size_bytes, limit })
+        }
+        let parts = std.text.split(entry.rel_path, "/")
+        let parent = ""
+        for i in 0..(parts.len() - 1) {
+            if i > 0 { parent.push("/") }
+            parent.push(parts[i])
+            if paths.get_cloned(parent) is .Some(dir) && !dir { fail .PathCollision }
+        }
+    }
+}
+
+priv fn Inbound.commit(t: Inbound, file_index: u32, actual_sha256: [u8; 32]) -> TransferAction {
+    let entry = t.files[file_index.to_u64()].entry.clone()
+    .VerifyAndCommit {
+        transfer_id: t.transfer_id, file_index,
+        stage_path: "${t.staging_dir}/${entry.rel_path}",
+        target_path: "${t.destination}${entry.rel_path}",
+        expected_sha256: entry.expected_sha256, actual_sha256,
+        mode: entry.mode, is_dir: entry.is_dir,
+    }
+}
+
+priv fn Inbound.complete(t: Inbound, mut actions: Vec<TransferAction>) {
+    // Apply directory modes only after every file has verified and committed.
+    for index in t.directories {
+        actions.push(t.commit(index, digest_zero()))
+    }
+    actions.push(.TransferComplete {
+        transfer_id: t.transfer_id, staging_dir: t.staging_dir.clone(),
+        file_count: t.files.len().to_u32(), total_bytes: t.lease.bytes,
+    })
+}
+
+priv fn Inbound.abort(t: Inbound, reason: AbortReason) -> TransferAction {
+    .AbortCleanup { transfer_id: t.transfer_id, staging_dir: t.staging_dir.clone(), reason }
+}
+
+pub fn FileTransferManager.accept_offer(mut m: FileTransferManager, offer: DragOffer,
+    staging_root: str, target_root: str) -> Vec<TransferAction> fails { TransferError } {
+    let transfer_id = offer.transfer_id
+    if m.has_transfer(transfer_id) { fail .DuplicateTransferId }
+    let chunk_size = checked_chunk_size(offer.entries.len(), offer.chunk_size)?
+    let staging_dir = try { stage_dir_for_transfer(staging_root, transfer_id)? } catch {
+        err => fail .InvalidPath(err),
+    }
+    let destination = try { root_prefix(target_root)? } catch { err => fail .InvalidPath(err) }
+    validate_entries(offer, m.budget.max_item_bytes())?
+    let lease = try { reserve_total(mut m.budget, offer.total_bytes, 0)? } catch {
+        err => fail .BudgetExceeded(err),
+    }
+    let t = Inbound {
+        peer_id: offer.peer_id, transfer_id, staging_dir, destination,
+        chunk_size, lease, files: Vec.new(), remaining: 0, directories: Vec.new(),
+    }
+    let actions: Vec<TransferAction> = Vec.new()
+    let empty = std.crypto.sha256([])
+    for entry in offer.entries {
+        if entry.is_dir {
+            t.directories.push(t.files.len().to_u32())
+        } else if entry.size_bytes == 0 {
+            if !digest_eq(entry.expected_sha256, empty) {
+                m.budget.release(move lease)
+                actions.push(t.abort(.ChecksumMismatch))
+                return actions
+            }
+        } else {
+            t.remaining += 1
+        }
+        t.files.push(ReceivingFile { entry: entry.clone(), hasher: std.crypto.Sha256.new() })
+    }
+    actions.push(.CreateStagingDir { transfer_id, path: t.staging_dir.clone(), mode: 448 })
+    // Sorting ensures parents are created before their children.
+    t.directories.sort_by { a, b =>
+        offer.entries[a.to_u64()].rel_path.cmp(offer.entries[b.to_u64()].rel_path)
+    }
+    for index in t.directories {
+        let path = t.files[index.to_u64()].entry.rel_path.clone()
+        actions.push(.CreateStagingDir { transfer_id, path: "${t.staging_dir}/$path", mode: 448 })
+    }
+    for i in 0..t.files.len() {
+        if !t.files[i].entry.is_dir && t.files[i].entry.size_bytes == 0 {
+            actions.push(t.commit(i.to_u32(), empty))
+        }
+    }
+    if t.remaining == 0 {
+        t.complete(mut actions)
+        m.budget.release(move lease)
+    } else {
+        m.active.insert(transfer_id, move t)
+    }
+    actions
+}
+
+priv fn Inbound.receive(mut t: Inbound, file_index: u32, offset: u64,
+    data: Vec<u8>) -> Vec<TransferAction> fails { TransferError } {
+    let i = file_index.to_u64()
+    if i >= t.files.len() { fail .InvalidFileIndex }
+    if t.files[i].entry.is_dir { fail .DirectoryChunkRejected }
+    let expected = t.files[i].received_bytes
+    let file_size = t.files[i].entry.size_bytes
+    if expected == file_size { fail .FileAlreadyCompleted }
+    if offset != expected { fail .OutOfOrderChunk { expected, got: offset } }
+    let len = data.len()
+    if len == 0 || len > t.chunk_size { fail .InvalidChunkSize }
+    if len > file_size - expected { fail .OutOfBoundsChunk { offset, len, file_size } }
+
+    let actions: Vec<TransferAction> = Vec.new()
+    t.files[i].hasher.update(data.view_of())
+    t.files[i].received_bytes += len
+    let final_chunk = t.files[i].received_bytes == file_size
+    let actual = digest_zero()
+    if final_chunk {
+        actual = t.files[i].hasher.finish()
+        if !digest_eq(actual, t.files[i].entry.expected_sha256) {
+            t.remaining = 0
+            actions.push(t.abort(.ChecksumMismatch))
+            return actions
+        }
+    }
+    actions.push(.WriteChunk {
+        transfer_id: t.transfer_id, file_index, offset, data: data.clone(),
+        stage_path: "${t.staging_dir}/${t.files[i].entry.rel_path}",
+    })
+    if final_chunk {
+        t.remaining -= 1
+        actions.push(t.commit(file_index, actual))
+        if t.remaining == 0 { t.complete(mut actions) }
+    }
+    actions
+}
+
+pub fn FileTransferManager.receive_chunk(mut m: FileTransferManager, transfer_id: u64,
+    file_index: u32, offset: u64, data: Vec<u8>) -> Vec<TransferAction> fails { TransferError } {
+    let i = m.active.index_of(transfer_id) ?? fail .UnknownTransfer
+    let transfers = m.active.values_view_mut()
+    let actions = transfers[i].receive(file_index, offset, data)?
+    if transfers[i].remaining == 0 {
+        m.budget.release_by_id(transfers[i].lease.id)
+        let _ = m.active.remove(transfer_id)
+    }
+    actions
+}
+
+pub fn FileTransferManager.cancel_transfer(mut m: FileTransferManager, transfer_id: u64,
+    reason: AbortReason) -> Option<TransferAction> {
+    let .Some(t) = m.active.remove(transfer_id) else { return .None }
+    m.budget.release_by_id(t.lease.id)
+    .Some(t.abort(reason))
+}
+
+pub fn FileTransferManager.on_peer_disconnect(mut m: FileTransferManager, peer_id: PeerId) -> Vec<TransferAction> {
+    let actions: Vec<TransferAction> = Vec.new()
+    let ids = m.active.keys()
+    for id in ids {
+        if m.active.get_view(id) is .Some(t) && t.peer_id == peer_id {
+            if m.cancel_transfer(id, .PeerDisconnected) is .Some(action) {
+                actions.push(move action)
+            }
+        }
+    }
+    actions
+}

@@ -1,0 +1,193 @@
+namespace tele_core
+
+pub const TELE_VERSION: str = "0.1.0"
+@derive(Copy, Show)
+pub enum CoreError { Config, Identity, Network, Host, Storage }
+
+// Blood 0.0.28 limits @target to FFI, exports and tests.
+pub fn local_os_kind() -> u8 {
+    if std.os.linux() { tele_proto.OS_LINUX } else { tele_proto.OS_MACOS }
+}
+
+pub fn os_name() -> str {
+    if local_os_kind() == tele_proto.OS_MACOS { "macos" } else { "linux" }
+}
+
+pub fn local_arch_kind() -> u8 {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => tele_proto.ARCH_AARCH64,
+        .Some(.X86_64) => tele_proto.ARCH_AMD64,
+        _ => tele_proto.ARCH_ARMV7,
+    }
+}
+
+pub fn arch_name() -> str {
+    let k = local_arch_kind()
+    if k == tele_proto.ARCH_AARCH64 { return "aarch64" }
+    if k == tele_proto.ARCH_AMD64 { "amd64" } else { "armv7" }
+}
+
+@derive(std.Json)
+pub struct AppConfig {
+    pub device_name: str
+    pub home_dir: str
+    pub enable_ble: bool = true
+    pub enable_mdns: bool = true
+    pub enable_relay: bool = true
+    pub udp_port: u16 = 0
+    pub auto_position_default: bool = true
+    pub clipboard_enabled: bool = true
+    pub clipboard_max_mb: u32 = 16
+    pub file_dnd_enabled: bool = true
+    pub away_displays_enabled: bool = true
+    pub show_menubar_icon: bool = true
+    pub setup_completed: bool = false
+    pub headless: bool = false
+}
+
+pub fn resolve_home_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
+    if override_dir is .Some(dir) { if !dir.is_empty() { return dir.clone() } }
+    if std.sys.Env.var("TELESTHETIC_HOME") is .Some(dir) { if !dir.is_empty() { return dir.clone() } }
+    let home = std.sys.Env.var("HOME") ?? "."
+    if local_os_kind() == tele_proto.OS_MACOS { return "$home/Library/Application Support/Telesthetic" }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    "$base/telesthetic"
+}
+
+pub fn default_config(home_override: Option<str>) -> AppConfig needs { std.sys.Env } {
+    AppConfig { device_name: std.sys.Env.var("HOSTNAME") ?? os_name(), home_dir: resolve_home_dir(home_override) }
+}
+
+pub fn peer_num_id(id: tele_proto.PeerId) -> u64 { std.bytes.load_u64_le(id.bytes, 0) }
+pub fn peer_id_lo(id: tele_proto.PeerId) -> u32 { std.bytes.load_u32_le(id.bytes, 0) }
+pub fn peer_id_hi(id: tele_proto.PeerId) -> u32 { std.bytes.load_u32_le(id.bytes, 4) }
+pub fn combine_target_id(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+
+pub fn atomic_write(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    try { file.write_all(data)? } catch {
+        e => {
+            file.abort()
+            fail e
+        },
+    }
+    file.commit()?
+}
+
+pub fn save_identity(home: str, key: [u8; 32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    atomic_write("$home/identity.key", std.enc.hex_str(key))?
+}
+
+pub fn load_identity(home: str) -> Option<[u8; 32]> needs { std.sys.Fs } fails { CoreError } {
+    try {
+        let path = "$home/identity.key"
+        if !std.sys.Fs.exists(path)? { return .None }
+        let key = tele_proto.PeerId.from_hex(std.sys.Fs.read_text(path)?)?
+        .Some(key.bytes)
+    } catch { _ => fail CoreError.Identity }
+}
+
+pub fn save_config(cfg: AppConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.home_dir)?
+    atomic_write("${cfg.home_dir}/config.json", std.json.encode(cfg))?
+}
+
+pub fn decode_config_compat(text: str, home_override: Option<str>) -> AppConfig
+    needs { std.sys.Env } fails { CoreError } {
+    try {
+        let input = std.json.decode<std.json.Value>(text)?
+        if !(input is .Object { .. }) { fail CoreError.Config }
+        let defaults = default_config(home_override)
+        let schema = std.json.decode<std.json.Value>(std.json.encode(defaults))?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if schema is .Object { keys, values } {
+            for i in 0..keys.len() {
+                w.field(keys[i], (try input.get(keys[i])).ok() ?? values[i].clone())
+            }
+        }
+        w.end_object()
+        let cfg = std.json.decode<AppConfig>(w.finish())?
+        cfg.home_dir = defaults.home_dir.clone()
+        cfg
+    } catch { _ => fail CoreError.Config }
+}
+
+pub fn load_config(home: Option<str>) -> AppConfig needs { std.sys.Env, std.sys.Fs } fails { CoreError } {
+    let dir = resolve_home_dir(home)
+    let path = "$dir/config.json"
+    try {
+        if !std.sys.Fs.exists(path)? { return default_config(home) }
+        decode_config_compat(std.sys.Fs.read_text(path)?, .Some(dir.clone()))?
+    } catch { _ => fail CoreError.Config }
+}
+
+pub fn load_trust(home: str) -> tele_net.TrustStore needs { std.sys.Fs } fails { CoreError } {
+    let path = "$home/trust.json"
+    try {
+        if !std.sys.Fs.exists(path)? { return tele_net.TrustStore.new() }
+        tele_net.TrustStore.load(path)?
+    } catch { _ => fail CoreError.Storage }
+}
+
+pub fn save_trust(home: str, store: tele_net.TrustStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.save("$home/trust.json")?
+}
+
+@derive(Copy, std.Json)
+pub struct Screen {
+    id: u32, x: i32, y: i32, width: u32, height: u32, scale_milli: u32, refresh_mhz: u32, is_virtual: bool
+}
+
+@derive(std.Json)
+priv struct SavedNode {
+    peer_key: str, name: str, pos_x: i32, pos_y: i32, displays: Vec<Screen>,
+    auto_position: bool, manual_locked: bool, pinned_away: bool
+}
+
+pub fn screens(n: tele_layout.PeerNode) -> Vec<Screen> {
+    let rows = Vec.new<Screen>()
+    for d in n.displays {
+        rows.push(Screen { id: d.id, x: d.x, y: d.y, width: d.width, height: d.height,
+            scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual })
+    }
+    rows
+}
+
+pub fn save_layout(home: str, canvas: tele_layout.LayoutCanvas) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = Vec.new<SavedNode>()
+    for n in canvas.peers {
+        rows.push(SavedNode { peer_key: n.peer_key.clone(), name: n.name.clone(), pos_x: n.pos_x,
+            pos_y: n.pos_y, displays: screens(n), auto_position: n.auto_position,
+            manual_locked: n.manual_locked, pinned_away: n.pinned_away })
+    }
+    atomic_write("$home/layout.json", std.json.encode(rows))?
+}
+
+pub fn load_layout(home: str, local_key: str) -> tele_layout.LayoutCanvas needs { std.sys.Fs } fails { CoreError } {
+    let canvas = tele_layout.LayoutCanvas.new(local_key)
+    let path = "$home/layout.json"
+    try {
+        if !std.sys.Fs.exists(path)? { return canvas }
+        let rows = std.json.decode<Vec<SavedNode>>(std.sys.Fs.read_text(path)?)?
+        for n in rows {
+            let displays = Vec.new<tele_layout.DisplayRect>()
+            for d in n.displays {
+                displays.push(tele_layout.DisplayRect { id: d.id, x: d.x, y: d.y, width: d.width,
+                    height: d.height, scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual })
+            }
+            let _ = tele_layout.upsert_peer(mut canvas, tele_layout.PeerNode {
+                peer_key: n.peer_key.clone(), name: n.name.clone(), pos_x: n.pos_x, pos_y: n.pos_y,
+                displays, auto_position: n.auto_position, manual_locked: n.manual_locked,
+                pinned_away: n.pinned_away, online: n.peer_key == local_key })
+        }
+        canvas
+    } catch { _ => fail CoreError.Storage }
+}
+
+priv fn ui_identity(mut w: std.json.Writer, id: tele_proto.PeerId) {
+    w.field("id", peer_num_id(id))
+    w.field("id_lo", peer_id_lo(id))
+    w.field("id_hi", peer_id_hi(id))
+    w.field("peer_key", id.to_hex())
+}

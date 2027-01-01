@@ -1,0 +1,191 @@
+namespace tele_spatial
+
+@derive(Copy)
+pub struct ImuSample {
+    pub accel_x: f32 = 0.0
+    pub accel_y: f32 = 0.0
+    pub accel_z: f32 = 0.0
+    pub gyro_x: f32 = 0.0
+    pub gyro_y: f32 = 0.0
+    pub gyro_z: f32 = 0.0
+    pub lid_angle_deg: f32 = -1.0
+    pub valid_mask: u32 = 0
+    pub timestamp_us: u64
+}
+
+@derive(Copy)
+pub struct BleRssiSample {
+    pub peer_id: u64
+    pub rssi_dbm: f32
+    pub timestamp_us: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation { Flat, Landscape, Portrait, Inverted }
+@derive(Copy, Eq, Show)
+pub enum LidState { Unknown, Closed, Open }
+@derive(Copy, Eq, Show)
+pub enum MotionState { Stationary, Moving, Settling }
+
+@derive(Copy)
+pub struct MotionCue {
+    pub lateral_m: f64 = 0.0
+    pub yaw_rad: f64 = 0.0
+    pub tilted: bool = false
+    pub lid_opened: bool = false
+    pub lid_closed: bool = false
+}
+
+@derive(Copy)
+pub enum MotionEvent { None, TriggerUltrasonicRanging(MotionCue) }
+
+pub struct MotionMonitor {
+    pub peer_id: u64
+    pub auto_position_enabled: bool
+    pub state: MotionState = .Stationary
+    pub orientation: Orientation = .Flat
+    pub lid: LidState = .Unknown
+    pub cue: MotionCue = MotionCue {}
+    pub accel_variance: f64 = 0.0
+    pub accel_rms: f64 = 0.0
+    pub angular_speed: f64 = 0.0
+    priv gravity: Option<ImuSample> = .None
+    priv history: Vec<f64> = []
+    priv cursor: u64 = 0
+    priv velocity: f64 = 0.0
+    priv last_us: u64 = 0
+    priv last_imu_us: Option<u64> = .None
+    priv last_imu_active_us: Option<u64> = .None
+    priv calm_us: u64 = 0
+    priv previous_dbm: Option<f32> = .None
+}
+
+pub fn MotionMonitor.new(peer_id: u64, auto_position_enabled: bool) -> MotionMonitor {
+    MotionMonitor { peer_id, auto_position_enabled }
+}
+
+pub fn MotionMonitor.set_auto_position(mut m: MotionMonitor, enabled: bool) {
+    m.auto_position_enabled = enabled
+}
+
+priv fn classify(g: ImuSample) -> Orientation {
+    let x = std.f32.abs(g.accel_x)
+    let y = std.f32.abs(g.accel_y)
+    if std.f32.abs(g.accel_z) >= x && std.f32.abs(g.accel_z) >= y {
+        if g.accel_z < 0.0 { .Inverted } else { .Flat }
+    } else if x > y { .Landscape } else { .Portrait }
+}
+
+priv fn MotionMonitor.acceleration(mut m: MotionMonitor, s: ImuSample, dt: f64) -> f64 {
+    let g = m.gravity ?? s
+    let alpha = (dt / (0.25 + dt)).to_f32()
+    g.accel_x += alpha * (s.accel_x - g.accel_x)
+    g.accel_y += alpha * (s.accel_y - g.accel_y)
+    g.accel_z += alpha * (s.accel_z - g.accel_z)
+    m.orientation = classify(g)
+    m.gravity = .Some(g)
+    let x = (s.accel_x - g.accel_x).to_f64()
+    let y = (s.accel_y - g.accel_y).to_f64()
+    let z = (s.accel_z - g.accel_z).to_f64()
+    let magnitude = std.f64.sqrt(x * x + y * y + z * z)
+    if m.history.len() < 8 {
+        m.history.push(magnitude)
+    } else {
+        m.history[m.cursor] = magnitude
+        m.cursor = (m.cursor + 1) % 8
+    }
+    let sum = 0.0f64
+    let squares = 0.0f64
+    for v in m.history {
+        sum += v
+        squares += v * v
+    }
+    let mean = sum / m.history.len().to_f64()
+    let energy = squares / m.history.len().to_f64()
+    m.accel_rms = std.f64.sqrt(energy)
+    let variance = energy - mean * mean
+    m.accel_variance = if variance > 0.0 { variance } else { 0.0 }
+    x
+}
+
+priv fn MotionMonitor.advance(mut m: MotionMonitor, now: u64, active: bool) -> MotionEvent {
+    m.last_us = now
+    if active {
+        if m.state == .Stationary {
+            m.cue = MotionCue {}
+            m.velocity = 0.0
+        }
+        m.state = .Moving
+    } else if m.state == .Moving {
+        m.state = .Settling
+        m.calm_us = now
+    } else if m.state == .Settling && now - m.calm_us >= 400000 {
+        m.state = .Stationary
+        if m.auto_position_enabled { return .TriggerUltrasonicRanging(m.cue) }
+    }
+    .None
+}
+
+pub fn MotionMonitor.observe_ble(mut m: MotionMonitor, s: BleRssiSample) -> MotionEvent {
+    if s.peer_id != m.peer_id || s.timestamp_us < m.last_us || !std.f32.is_finite(s.rssi_dbm) { return .None }
+    let jump = std.f32.abs(s.rssi_dbm - (m.previous_dbm ?? s.rssi_dbm))
+    m.previous_dbm = .Some(s.rssi_dbm)
+    if jump < 9.0 && m.state == .Moving {
+        if m.last_imu_active_us is .Some(t) {
+            if s.timestamp_us - t < 150000 {
+                m.last_us = s.timestamp_us
+                return .None
+            }
+        }
+    }
+    m.advance(s.timestamp_us, jump >= 9.0)
+}
+
+pub fn MotionMonitor.observe_imu(mut m: MotionMonitor, s: ImuSample) -> MotionEvent {
+    if s.timestamp_us < m.last_us { return .None }
+    let accel = (s.valid_mask & SENSOR_VALID_ACCEL) != 0 &&
+        std.f32.is_finite(s.accel_x) && std.f32.is_finite(s.accel_y) && std.f32.is_finite(s.accel_z)
+    let gyro = (s.valid_mask & SENSOR_VALID_GYRO) != 0 &&
+        std.f32.is_finite(s.gyro_x) && std.f32.is_finite(s.gyro_y) && std.f32.is_finite(s.gyro_z)
+    let lid = (s.valid_mask & SENSOR_VALID_LID) != 0 &&
+        std.f32.is_finite(s.lid_angle_deg) && s.lid_angle_deg >= 0.0
+    if !accel && !gyro && !lid { return .None }
+    let dt = clamp((s.timestamp_us - (m.last_imu_us ?? s.timestamp_us)).to_f64() / 1000000.0, 0.0, 0.1)
+    m.last_imu_us = .Some(s.timestamp_us)
+    let old = m.orientation
+    let previous = m.lid
+    let lateral = 0.0f64
+    let yaw = 0.0f64
+    let active = false
+    if accel {
+        lateral = m.acceleration(s, dt)
+        active = m.accel_variance > 0.045 || m.accel_rms > 0.45
+    }
+    if gyro {
+        let x = s.gyro_x.to_f64()
+        let y = s.gyro_y.to_f64()
+        yaw = s.gyro_z.to_f64()
+        m.angular_speed = std.f64.sqrt(x * x + y * y + yaw * yaw)
+        active = active || m.angular_speed > 0.25
+    }
+    if lid {
+        if s.lid_angle_deg <= 5.0 { m.lid = .Closed }
+        if s.lid_angle_deg >= 12.0 { m.lid = .Open }
+    }
+    let changed = previous != .Unknown && previous != m.lid
+    let tilt = (old == .Landscape && m.orientation == .Portrait) ||
+        (old == .Portrait && m.orientation == .Landscape)
+    active = active || changed || tilt
+    if active { m.last_imu_active_us = .Some(s.timestamp_us) }
+    let event = m.advance(s.timestamp_us, active)
+    if m.state == .Moving {
+        let decay = 1.0 / (1.0 + dt)
+        m.velocity = (m.velocity + lateral * dt) * decay
+        m.cue.lateral_m = (m.cue.lateral_m + m.velocity * dt) * decay
+        m.cue.yaw_rad = (m.cue.yaw_rad + yaw * dt) * decay
+        m.cue.tilted = m.cue.tilted || tilt
+        m.cue.lid_opened = m.cue.lid_opened || (changed && m.lid == .Open)
+        m.cue.lid_closed = m.cue.lid_closed || (changed && m.lid == .Closed)
+    }
+    event
+}

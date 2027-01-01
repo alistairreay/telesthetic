@@ -1,0 +1,240 @@
+namespace tele_stream
+
+// TT, version, tile side, key flag, width/height (u16), record count (u32).
+// Records are strictly row-major: tile x/y (u16), tag, size (u16), data.
+// RLE stores (run length minus one, RGBA word), including 256-pixel runs.
+priv const RAW: u8 = 0
+priv const RUNS: u8 = 1
+priv const XOR_RUNS: u8 = 2
+
+@derive(Copy, Eq, Show)
+pub enum TileError { Header, Dimensions, Reference, Record, Payload }
+
+pub struct TileEncodedFrame {
+    bytes: Vec<u8>, dirty_tiles: u32, total_tiles: u32,
+    dirty_ratio_pm: u32, delta_energy: u32, is_keyframe: bool
+}
+
+@derive(Copy)
+priv struct Grid { width: u64, height: u64, cols: u64, count: u64 }
+
+priv fn grid(w: u32, h: u32) -> Result<Grid, TileError> {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .Err(.Dimensions) }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if width * height > 33554432 { return .Err(.Dimensions) }
+    let cols = (width + 15) / 16
+    .Ok(Grid { width, height, cols, count: cols * ((height + 15) / 16) })
+}
+
+@derive(Copy)
+priv struct Tile { start: u64, stride: u64, width: u64, pixels: u64 }
+
+priv fn Grid.tile(g: Grid, i: u64) -> Tile {
+    let x = i % g.cols * 16
+    let y = i / g.cols * 16
+    let width = std.num.min(16, g.width - x)
+    Tile { start: (y * g.width + x) * 4, stride: g.width * 4, width,
+           pixels: width * std.num.min(16, g.height - y) }
+}
+
+priv fn Tile.offset(t: Tile, p: u64) -> u64 {
+    t.start + p / t.width * t.stride + p % t.width * 4
+}
+
+@overflow(wrap)
+priv fn tile_hash(t: Tile, b: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for p in 0..t.pixels {
+        h = (h ^ read32(b, t.offset(p))) * 16777619
+    }
+    h
+}
+
+priv fn same_pixels(t: Tile, a: [u8], b: [u8]) -> bool {
+    for p in 0..t.pixels {
+        let at = t.offset(p)
+        if read32(a, at) != read32(b, at) { return false }
+    }
+    true
+}
+
+priv fn runs(words: [u32], mut out: std.bytes.Bytes) {
+    out.clear()
+    let start: u64 = 0
+    for i in 1..=words.len() {
+        if i == words.len() || words[i] != words[start] {
+            out.push_byte((i - start - 1).to_u8())
+            out.push_u32_be(words[start])
+            start = i
+        }
+    }
+}
+
+pub struct TileEncoder {
+    priv previous: Vec<u8>, priv hashes: Vec<u32>, priv width: u32 = 0
+}
+
+pub fn TileEncoder.new() -> TileEncoder {
+    TileEncoder { previous: [], hashes: [] }
+}
+
+pub fn TileEncoder.encode_frame(mut e: TileEncoder, rgba: [u8], w: u32, h: u32,
+                                force_key: bool) -> Result<TileEncodedFrame, TileError> {
+    let g = grid(w, h)?
+    if rgba.len() != g.width * g.height * 4 { return .Err(.Dimensions) }
+    let key = force_key || e.width != w || e.previous.len() != rgba.len()
+    if key { e.hashes = Vec.filled<u32>(g.count, 0) }
+    let body = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let delta = std.bytes.Bytes.new()
+    let pixels = Vec.with_capacity<u32>(256)
+    let diff = Vec.with_capacity<u32>(256)
+    let dirty: u64 = 0
+    let changed: u64 = 0
+    for i in 0..g.count {
+        let t = g.tile(i)
+        let hash = tile_hash(t, rgba)
+        if !key && e.hashes[i] == hash && same_pixels(t, rgba, e.previous) { continue }
+        e.hashes[i] = hash
+        dirty += 1
+        pixels.clear()
+        diff.clear()
+        for p in 0..t.pixels {
+            let at = t.offset(p)
+            let word = read32(rgba, at)
+            pixels.push(word)
+            if key { changed += 1 } else {
+                let d = word ^ read32(e.previous, at)
+                if d != 0 { changed += 1 }
+                diff.push(d)
+            }
+        }
+        runs(pixels, mut plain)
+        if !key { runs(diff, mut delta) }
+        body.push_u16_be((i % g.cols).to_u16())
+        body.push_u16_be((i / g.cols).to_u16())
+        let size = t.pixels * 4
+        if !key && delta.len() < plain.len() && delta.len() < size {
+            body.push_byte(XOR_RUNS)
+            body.push_u16_be(delta.len().to_u16())
+            body.push_bytes(delta.view_of())
+        } else if plain.len() < size {
+            body.push_byte(RUNS)
+            body.push_u16_be(plain.len().to_u16())
+            body.push_bytes(plain.view_of())
+        } else {
+            body.push_byte(RAW)
+            body.push_u16_be(size.to_u16())
+            for word in pixels { body.push_u32_be(word) }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 13)
+    out.push_u16_be(0x5454)
+    out.push_byte(1)
+    out.push_byte(16)
+    out.push_byte(if key { 1 } else { 0 })
+    out.push_u16_be(w.to_u16())
+    out.push_u16_be(h.to_u16())
+    out.push_u32_be(dirty.to_u32())
+    out.push_bytes(body.view_of())
+    if dirty > 0 { e.previous = rgba.to_vec() }
+    e.width = w
+    .Ok(TileEncodedFrame { bytes: std.bytes.Bytes.into_vec(move out),
+        dirty_tiles: dirty.to_u32(), total_tiles: g.count.to_u32(),
+        dirty_ratio_pm: (dirty * 1000 / g.count).to_u32(),
+        delta_energy: (changed * 1000 / (g.width * g.height)).to_u32(), is_keyframe: key })
+}
+
+pub struct TileDecoder { priv previous: Vec<u8>, priv width: u64 = 0 }
+
+pub fn TileDecoder.new() -> TileDecoder { TileDecoder { previous: [] } }
+
+priv fn TileDecoder.validate(d: TileDecoder, b: [u8]) -> Result<Grid, TileError> {
+    if b.len() < 13 || read16(b, 0) != 0x5454 || b[2] != 1 || b[3] != 16 || b[4] > 1 {
+        return .Err(.Header)
+    }
+    let g = grid(read16(b, 5).to_u32(), read16(b, 7).to_u32())?
+    let key = b[4] == 1
+    if !key && (g.width != d.width || d.previous.len() != g.width * g.height * 4) {
+        return .Err(.Reference)
+    }
+    let n = read32(b, 9).to_u64()
+    if n > g.count || (key && n != g.count) { return .Err(.Record) }
+    let pos: u64 = 13
+    let next: u64 = 0
+    for _ in 0..n {
+        if b.len() - pos < 7 { return .Err(.Record) }
+        let x = read16(b, pos).to_u64()
+        let i = read16(b, pos + 2).to_u64() * g.cols + x
+        if x >= g.cols || i >= g.count || i < next { return .Err(.Record) }
+        next = i + 1
+        let tag = b[pos + 4]
+        let size = read16(b, pos + 5).to_u64()
+        pos += 7
+        if size > b.len() - pos || tag > XOR_RUNS || (key && tag == XOR_RUNS) {
+            return .Err(.Payload)
+        }
+        let pixels = g.tile(i).pixels
+        if tag == RAW {
+            if size != pixels * 4 { return .Err(.Payload) }
+        } else {
+            if size % 5 != 0 || size > pixels * 5 { return .Err(.Payload) }
+            let total: u64 = 0
+            for j in 0..(size / 5) { total += b[pos + j * 5].to_u64() + 1 }
+            if total != pixels { return .Err(.Payload) }
+        }
+        pos += size
+    }
+    if pos != b.len() { return .Err(.Payload) }
+    .Ok(g)
+}
+
+// Validation precedes every write, so a failed delta cannot poison the reference.
+priv fn TileDecoder.apply(mut d: TileDecoder, b: [u8], g: Grid, mut dst: [u8]) {
+    if b[4] == 0 {
+        for i in 0..dst.len() { dst[i] = d.previous[i] }
+    }
+    let pos: u64 = 13
+    for _ in 0..read32(b, 9).to_u64() {
+        let t = g.tile(read16(b, pos + 2).to_u64() * g.cols + read16(b, pos).to_u64())
+        let tag = b[pos + 4]
+        pos += 7
+        let remaining: u64 = 0
+        let word: u32 = 0
+        for p in 0..t.pixels {
+            if remaining == 0 {
+                remaining = 1
+                if tag != RAW {
+                    remaining += b[pos].to_u64()
+                    pos += 1
+                }
+                word = read32(b, pos)
+                pos += 4
+            }
+            remaining -= 1
+            let at = t.offset(p)
+            let value = if tag == XOR_RUNS { word ^ read32(d.previous, at) } else { word }
+            dst[at] = (value >> 24).to_u8()
+            dst[at + 1] = ((value >> 16) & 255).to_u8()
+            dst[at + 2] = ((value >> 8) & 255).to_u8()
+            dst[at + 3] = (value & 255).to_u8()
+        }
+    }
+    d.previous = dst.to_vec()
+    d.width = g.width
+}
+
+pub fn TileDecoder.decode_into(mut d: TileDecoder, b: [u8], mut dst: [u8]) -> Result<(), TileError> {
+    let g = d.validate(b)?
+    if dst.len() != g.width * g.height * 4 { return .Err(.Dimensions) }
+    d.apply(b, g, mut dst)
+    .Ok(())
+}
+
+pub fn TileDecoder.decode_frame(mut d: TileDecoder, b: [u8]) -> Result<Vec<u8>, TileError> {
+    let g = d.validate(b)?
+    let dst = Vec.filled<u8>(g.width * g.height * 4, 0)
+    d.apply(b, g, mut dst)
+    .Ok(dst)
+}

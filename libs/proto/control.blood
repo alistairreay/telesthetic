@@ -1,0 +1,370 @@
+namespace tele_proto
+
+@derive(Copy, Eq, Show)
+pub struct DisplayDesc {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_milli: u32,
+    pub refresh_mhz: u32,
+    pub is_virtual: bool,
+}
+
+@derive(Eq, Show)
+pub struct FileEntryMeta {
+    pub rel_path: str,
+    pub size: u64,
+    pub is_dir: bool,
+    pub mode: u32,
+    pub sha256: [u8; 32],
+}
+
+priv fn check_sas(code: u32) fails { ProtoError } {
+    if code > 999999 { fail ProtoError.InvalidField { code: CONTROL_PAIR_CONFIRM } }
+}
+
+priv fn check_edge(edge: u8) fails { ProtoError } {
+    if edge > EDGE_BOTTOM { fail ProtoError.InvalidField { code: CONTROL_KVM_ENTER } }
+}
+
+priv fn push_displays(mut out: Vec<u8>, items: Vec<DisplayDesc>) fails { ProtoError } {
+    check_len(items.len(), MAX_DISPLAYS)?
+    out.push_u16_be(items.len().to_u16())
+    for item in items {
+        out.push_u32_be(item.id)
+        push_i32_be(mut out, item.x)
+        push_i32_be(mut out, item.y)
+        out.push_u32_be(item.width)
+        out.push_u32_be(item.height)
+        out.push_u32_be(item.scale_milli)
+        out.push_u32_be(item.refresh_mhz)
+        push_bool(mut out, item.is_virtual)
+    }
+}
+
+priv fn read_displays(mut r: std.bytes.Reader) -> Vec<DisplayDesc> fails { ProtoError } {
+    let count = read_u16(mut r)?.to_u64()
+    check_len(count, MAX_DISPLAYS)?
+    // Minimum wire size per record.
+    if count > r.remaining() / 29 { fail ProtoError.Truncated }
+    let items = Vec.with_capacity<DisplayDesc>(count)
+    for _ in 0..count {
+        items.push(DisplayDesc {
+            id: read_u32(mut r)?,
+            x: read_i32(mut r)?,
+            y: read_i32(mut r)?,
+            width: read_u32(mut r)?,
+            height: read_u32(mut r)?,
+            scale_milli: read_u32(mut r)?,
+            refresh_mhz: read_u32(mut r)?,
+            is_virtual: read_bool(mut r)?,
+        })
+    }
+    items
+}
+
+priv fn push_entries(mut out: Vec<u8>, items: Vec<FileEntryMeta>) fails { ProtoError } {
+    check_len(items.len(), MAX_FILE_ENTRIES)?
+    out.push_u16_be(items.len().to_u16())
+    for item in items {
+        push_str(mut out, item.rel_path)?
+        out.push_u64_be(item.size)
+        push_bool(mut out, item.is_dir)
+        out.push_u32_be(item.mode)
+        out.push_bytes(item.sha256)
+    }
+}
+
+priv fn read_entries(mut r: std.bytes.Reader) -> Vec<FileEntryMeta> fails { ProtoError } {
+    let count = read_u16(mut r)?.to_u64()
+    check_len(count, MAX_FILE_ENTRIES)?
+    // Minimum wire size per record with an empty path.
+    if count > r.remaining() / 47 { fail ProtoError.Truncated }
+    let items = Vec.with_capacity<FileEntryMeta>(count)
+    for _ in 0..count {
+        items.push(FileEntryMeta {
+            rel_path: read_str(mut r)?,
+            size: read_u64(mut r)?,
+            is_dir: read_bool(mut r)?,
+            mode: read_u32(mut r)?,
+            sha256: read_bytes32(mut r)?,
+        })
+    }
+    items
+}
+
+@derive(Eq, Show)
+pub enum ControlMsg {
+    Hello { proto_ver: u16, caps: u32, name: str, os_kind: u8, arch_kind: u8, nonce: u64 },
+    PairRequest { device_name: str, nonce: u64 },
+    PairConfirm { sas_code: u32, accepted: bool },
+    LayoutAnnounce { gen: u64, auto_position: bool, displays: Vec<DisplayDesc> },
+    KvmEnter { edge: u8, pos_norm_u16: u16, active_drag_window: u32, active_drag_files: bool },
+    KvmLeave { reason: u8 },
+    WindowTeleportStart { session_id: u32, window_id: u32, width: u32, height: u32, scale_milli: u32, title: str },
+    WindowTeleportBounds { session_id: u32, x: i32, y: i32, width: u32, height: u32 },
+    WindowTeleportEnd { session_id: u32, restore: bool },
+    RemoteDisplayReq { session_id: u32, display_id: u32, virtual_w: u32, virtual_h: u32, scale_milli: u32, fps: u16 },
+    RemoteDisplayStop { session_id: u32 },
+    ClipboardEnvelope { lamport: u64, seq: u64, format: u8, sha256: [u8; 32], payload: Vec<u8> },
+    ClipboardAck { seq: u64, applied: bool },
+    FileDragOffer { transfer_id: u64, entries: Vec<FileEntryMeta> },
+    FileDragChunk { transfer_id: u64, file_idx: u32, offset: u64, data: Vec<u8> },
+    FileDragComplete { transfer_id: u64, ok: bool },
+}
+
+pub fn ControlMsg.kind(msg: ControlMsg) -> u8 {
+    match msg {
+        .Hello { .. } => CONTROL_HELLO,
+        .PairRequest { .. } => CONTROL_PAIR_REQUEST,
+        .PairConfirm { .. } => CONTROL_PAIR_CONFIRM,
+        .LayoutAnnounce { .. } => CONTROL_LAYOUT_ANNOUNCE,
+        .KvmEnter { .. } => CONTROL_KVM_ENTER,
+        .KvmLeave { .. } => CONTROL_KVM_LEAVE,
+        .WindowTeleportStart { .. } => CONTROL_WINDOW_TELEPORT_START,
+        .WindowTeleportBounds { .. } => CONTROL_WINDOW_TELEPORT_BOUNDS,
+        .WindowTeleportEnd { .. } => CONTROL_WINDOW_TELEPORT_END,
+        .RemoteDisplayReq { .. } => CONTROL_REMOTE_DISPLAY_REQ,
+        .RemoteDisplayStop { .. } => CONTROL_REMOTE_DISPLAY_STOP,
+        .ClipboardEnvelope { .. } => CONTROL_CLIPBOARD_ENVELOPE,
+        .ClipboardAck { .. } => CONTROL_CLIPBOARD_ACK,
+        .FileDragOffer { .. } => CONTROL_FILE_DRAG_OFFER,
+        .FileDragChunk { .. } => CONTROL_FILE_DRAG_CHUNK,
+        .FileDragComplete { .. } => CONTROL_FILE_DRAG_COMPLETE,
+    }
+}
+
+pub fn encode_control(msg: ControlMsg) -> Vec<u8> fails { ProtoError } {
+    let out = Vec.new<u8>()
+    encode_control_into(msg, mut out)?
+    out
+}
+
+/// Append one complete control, rolling back on validation failure.
+pub fn encode_control_into(msg: ControlMsg, mut out: Vec<u8>) fails { ProtoError } {
+    let start = out.len()
+    errdefer out.truncate(start)
+    out.push_u32_be(0)
+    out.push(msg.kind())
+    match msg {
+        .Hello { proto_ver, caps, name, os_kind, arch_kind, nonce } => {
+            out.push_u16_be(proto_ver)
+            out.push_u32_be(caps)
+            push_str(mut out, name)?
+            out.push(os_kind)
+            out.push(arch_kind)
+            out.push_u64_be(nonce)
+        },
+        .PairRequest { device_name, nonce } => {
+            push_str(mut out, device_name)?
+            out.push_u64_be(nonce)
+        },
+        .PairConfirm { sas_code, accepted } => {
+            check_sas(sas_code)?
+            out.push_u32_be(sas_code)
+            push_bool(mut out, accepted)
+        },
+        .LayoutAnnounce { gen, auto_position, displays } => {
+            out.push_u64_be(gen)
+            push_bool(mut out, auto_position)
+            push_displays(mut out, displays)?
+        },
+        .KvmEnter { edge, pos_norm_u16, active_drag_window, active_drag_files } => {
+            check_edge(edge)?
+            out.push(edge)
+            out.push_u16_be(pos_norm_u16)
+            out.push_u32_be(active_drag_window)
+            push_bool(mut out, active_drag_files)
+        },
+        .KvmLeave { reason } => {
+            out.push(reason)
+        },
+        .WindowTeleportStart { session_id, window_id, width, height, scale_milli, title } => {
+            out.push_u32_be(session_id)
+            out.push_u32_be(window_id)
+            out.push_u32_be(width)
+            out.push_u32_be(height)
+            out.push_u32_be(scale_milli)
+            push_str(mut out, title)?
+        },
+        .WindowTeleportBounds { session_id, x, y, width, height } => {
+            out.push_u32_be(session_id)
+            push_i32_be(mut out, x)
+            push_i32_be(mut out, y)
+            out.push_u32_be(width)
+            out.push_u32_be(height)
+        },
+        .WindowTeleportEnd { session_id, restore } => {
+            out.push_u32_be(session_id)
+            push_bool(mut out, restore)
+        },
+        .RemoteDisplayReq { session_id, display_id, virtual_w, virtual_h, scale_milli, fps } => {
+            out.push_u32_be(session_id)
+            out.push_u32_be(display_id)
+            out.push_u32_be(virtual_w)
+            out.push_u32_be(virtual_h)
+            out.push_u32_be(scale_milli)
+            out.push_u16_be(fps)
+        },
+        .RemoteDisplayStop { session_id } => {
+            out.push_u32_be(session_id)
+        },
+        .ClipboardEnvelope { lamport, seq, format, sha256, payload } => {
+            out.push_u64_be(lamport)
+            out.push_u64_be(seq)
+            out.push(format)
+            out.push_bytes(sha256)
+            push_blob(mut out, payload, MAX_CONTROL_FRAME_LEN)?
+        },
+        .ClipboardAck { seq, applied } => {
+            out.push_u64_be(seq)
+            push_bool(mut out, applied)
+        },
+        .FileDragOffer { transfer_id, entries } => {
+            out.push_u64_be(transfer_id)
+            push_entries(mut out, entries)?
+        },
+        .FileDragChunk { transfer_id, file_idx, offset, data } => {
+            out.push_u64_be(transfer_id)
+            out.push_u32_be(file_idx)
+            out.push_u64_be(offset)
+            push_blob(mut out, data, MAX_CONTROL_FRAME_LEN)?
+        },
+        .FileDragComplete { transfer_id, ok } => {
+            out.push_u64_be(transfer_id)
+            push_bool(mut out, ok)
+        },
+    }
+    let len = out.len() - start - 4
+    check_len(len, MAX_CONTROL_FRAME_LEN)?
+    out.put_u32_be(start, len.to_u32())
+}
+
+pub fn decode_control(buf: [u8]) -> ControlMsg fails { ProtoError } {
+    if try_decode_control_prefix(buf)? is .Some(pair) {
+        if pair.1 != buf.len() { fail ProtoError.TrailingBytes { count: buf.len() - pair.1 } }
+        return pair.0
+    }
+    fail ProtoError.Truncated
+}
+
+/// None means more bytes are needed. A complete but malformed frame always fails.
+pub fn try_decode_control_prefix(buf: [u8]) -> Option<(ControlMsg, u64)> fails { ProtoError } {
+    if buf.len() < 4 { return .None }
+    let len = std.bytes.load_u32_be(buf, 0).to_u64()
+    if len == 0 { fail ProtoError.InvalidField { code: 0 } }
+    check_len(len, MAX_CONTROL_FRAME_LEN)?
+    if buf.len() < len + 4 { return .None }
+    let r = std.bytes.Reader.new(buf[4..4 + len])
+    let tag = read_u8(mut r)?
+    let msg: ControlMsg = match tag {
+        CONTROL_HELLO => {
+            let proto_ver = read_u16(mut r)?
+            let caps = read_u32(mut r)?
+            let name = read_str(mut r)?
+            let os_kind = read_u8(mut r)?
+            let arch_kind = read_u8(mut r)?
+            let nonce = read_u64(mut r)?
+            .Hello { proto_ver, caps, name, os_kind, arch_kind, nonce }
+        },
+        CONTROL_PAIR_REQUEST => {
+            let device_name = read_str(mut r)?
+            let nonce = read_u64(mut r)?
+            .PairRequest { device_name, nonce }
+        },
+        CONTROL_PAIR_CONFIRM => {
+            let sas_code = read_u32(mut r)?
+            check_sas(sas_code)?
+            let accepted = read_bool(mut r)?
+            .PairConfirm { sas_code, accepted }
+        },
+        CONTROL_LAYOUT_ANNOUNCE => {
+            let gen = read_u64(mut r)?
+            let auto_position = read_bool(mut r)?
+            let displays = read_displays(mut r)?
+            .LayoutAnnounce { gen, auto_position, displays }
+        },
+        CONTROL_KVM_ENTER => {
+            let edge = read_u8(mut r)?
+            check_edge(edge)?
+            let pos_norm_u16 = read_u16(mut r)?
+            let active_drag_window = read_u32(mut r)?
+            let active_drag_files = read_bool(mut r)?
+            .KvmEnter { edge, pos_norm_u16, active_drag_window, active_drag_files }
+        },
+        CONTROL_KVM_LEAVE => {
+            let reason = read_u8(mut r)?
+            .KvmLeave { reason }
+        },
+        CONTROL_WINDOW_TELEPORT_START => {
+            let session_id = read_u32(mut r)?
+            let window_id = read_u32(mut r)?
+            let width = read_u32(mut r)?
+            let height = read_u32(mut r)?
+            let scale_milli = read_u32(mut r)?
+            let title = read_str(mut r)?
+            .WindowTeleportStart { session_id, window_id, width, height, scale_milli, title }
+        },
+        CONTROL_WINDOW_TELEPORT_BOUNDS => {
+            let session_id = read_u32(mut r)?
+            let x = read_i32(mut r)?
+            let y = read_i32(mut r)?
+            let width = read_u32(mut r)?
+            let height = read_u32(mut r)?
+            .WindowTeleportBounds { session_id, x, y, width, height }
+        },
+        CONTROL_WINDOW_TELEPORT_END => {
+            let session_id = read_u32(mut r)?
+            let restore = read_bool(mut r)?
+            .WindowTeleportEnd { session_id, restore }
+        },
+        CONTROL_REMOTE_DISPLAY_REQ => {
+            let session_id = read_u32(mut r)?
+            let display_id = read_u32(mut r)?
+            let virtual_w = read_u32(mut r)?
+            let virtual_h = read_u32(mut r)?
+            let scale_milli = read_u32(mut r)?
+            let fps = read_u16(mut r)?
+            .RemoteDisplayReq { session_id, display_id, virtual_w, virtual_h, scale_milli, fps }
+        },
+        CONTROL_REMOTE_DISPLAY_STOP => {
+            let session_id = read_u32(mut r)?
+            .RemoteDisplayStop { session_id }
+        },
+        CONTROL_CLIPBOARD_ENVELOPE => {
+            let lamport = read_u64(mut r)?
+            let seq = read_u64(mut r)?
+            let format = read_u8(mut r)?
+            let sha256 = read_bytes32(mut r)?
+            let payload = read_blob(mut r, MAX_CONTROL_FRAME_LEN)?
+            .ClipboardEnvelope { lamport, seq, format, sha256, payload }
+        },
+        CONTROL_CLIPBOARD_ACK => {
+            let seq = read_u64(mut r)?
+            let applied = read_bool(mut r)?
+            .ClipboardAck { seq, applied }
+        },
+        CONTROL_FILE_DRAG_OFFER => {
+            let transfer_id = read_u64(mut r)?
+            let entries = read_entries(mut r)?
+            .FileDragOffer { transfer_id, entries }
+        },
+        CONTROL_FILE_DRAG_CHUNK => {
+            let transfer_id = read_u64(mut r)?
+            let file_idx = read_u32(mut r)?
+            let offset = read_u64(mut r)?
+            let data = read_blob(mut r, MAX_CONTROL_FRAME_LEN)?
+            .FileDragChunk { transfer_id, file_idx, offset, data }
+        },
+        CONTROL_FILE_DRAG_COMPLETE => {
+            let transfer_id = read_u64(mut r)?
+            let ok = read_bool(mut r)?
+            .FileDragComplete { transfer_id, ok }
+        },
+        _ => fail ProtoError.UnknownControlKind { kind: tag },
+    }
+    if r.remaining() != 0 { fail ProtoError.TrailingBytes { count: r.remaining() } }
+    .Some((msg, len + 4))
+}

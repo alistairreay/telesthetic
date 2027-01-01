@@ -1,0 +1,293 @@
+namespace tele_core
+
+@derive(Copy, Eq, Show)
+pub enum OnboardingStep { WelcomeDesk, Permissions, PairAndSpatial, Done }
+
+pub fn OnboardingStep.slug(s: OnboardingStep) -> str {
+    match s {
+        .WelcomeDesk => "welcome_desk", .Permissions => "permissions",
+        .PairAndSpatial => "pair_and_spatial", .Done => "done",
+    }
+}
+
+pub fn OnboardingStep.index(s: OnboardingStep) -> u32 {
+    match s { .WelcomeDesk => 0, .Permissions => 1, .PairAndSpatial => 2, .Done => 3 }
+}
+
+pub fn next_onboarding_step(step: OnboardingStep) -> OnboardingStep {
+    match step { .WelcomeDesk => .Permissions, .Permissions => .PairAndSpatial, .PairAndSpatial | .Done => .Done }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PermissionState { Granted, Missing, Optional, Unsupported }
+
+pub fn PermissionState.slug(s: PermissionState) -> str {
+    match s { .Granted => "granted", .Missing => "missing", .Optional => "optional", .Unsupported => "unsupported" }
+}
+
+pub fn PermissionState.is_granted(s: PermissionState) -> bool { s == .Granted }
+
+pub struct PermissionStatus {
+    pub id: str
+    pub label: str
+    pub required: bool
+    pub state: PermissionState
+    pub detail: str
+    pub action_target: str
+}
+
+pub struct OnboardingPlan {
+    pub needed: bool
+    pub step: OnboardingStep
+    pub os: str
+    pub device_name: str
+    pub auto_position_default: bool
+    pub permissions: Vec<PermissionStatus>
+    pub hints: Vec<str>
+}
+
+pub fn needs_onboarding(cfg: AppConfig) -> bool { !cfg.setup_completed && !cfg.headless }
+
+priv fn permission(id: str, label: str, required: bool, granted: bool, detail: str, target: str) -> PermissionStatus {
+    let state: PermissionState = if granted { .Granted } else if required { .Missing } else { .Optional }
+    PermissionStatus { id: id.clone(), label: label.clone(), required, state, detail: detail.clone(), action_target: target.clone() }
+}
+
+priv const PAIR_HINT: str = "Run telesthetic ticket, then telesthetic pair TICKET on the other device."
+
+pub fn build_onboarding_plan(cfg: AppConfig, caps: u32, ble_status: tele_net.BleStatus,
+    trusted_count: u64, os_kind: u8) -> OnboardingPlan {
+    let permissions = Vec.new<PermissionStatus>()
+    let hints = Vec.new<str>()
+    let input = (caps & (tele_host.TELE_CAP_INPUT_CAPTURE | tele_host.TELE_CAP_INPUT_EMULATE)) != 0
+    let ble = ble_status == .Ready
+    let mac = os_kind == tele_proto.OS_MACOS
+    if mac {
+        let privacy = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
+        permissions.push(permission("accessibility", "Accessibility", true, input,
+            "Share keyboard and pointer control", "${privacy}Accessibility"))
+        permissions.push(permission("screen_recording", "Screen Recording", false,
+            (caps & tele_host.TELE_CAP_SCREEN_CAPTURE) != 0, "Stream displays and windows", "${privacy}ScreenCapture"))
+        permissions.push(permission("bluetooth", "Bluetooth", false, ble,
+            "Discover nearby devices", "${privacy}Bluetooth"))
+        permissions.push(permission("microphone", "Ultrasonic Mic", false,
+            (caps & tele_host.TELE_CAP_ULTRASONIC_IO) != 0, "Estimate device positions", "${privacy}Microphone"))
+    } else {
+        let session = tele_host.TELE_CAP_NATIVE_TRAY | tele_host.TELE_CAP_SCREEN_CAPTURE | tele_host.TELE_CAP_INPUT_CAPTURE
+        permissions.push(permission("display_session", "Wayland / X11 Session", true, (caps & session) != 0,
+            "Connect to your desktop", "Ensure WAYLAND_DISPLAY or DISPLAY is active"))
+        permissions.push(permission("input_access", "Input Group / Portal", true, input,
+            "Share keyboard and pointer control", "sudo usermod -aG input $$USER (then re-login)"))
+        permissions.push(permission("bluetooth", "Bluetooth (BLE)", false, ble,
+            "Discover nearby devices", "Ensure bluetoothd / BlueZ is running"))
+        permissions.push(permission("audio_sensors", "Audio & IMU Sensors", false,
+            (caps & (tele_host.TELE_CAP_ULTRASONIC_IO | tele_host.TELE_CAP_IMU_SENSOR)) != 0,
+            "Estimate device positions", "PipeWire/ALSA 48kHz audio & IIO sensors"))
+    }
+    let needed = needs_onboarding(cfg)
+    let step: OnboardingStep = if needed { .WelcomeDesk } else { .Done }
+    for p in permissions {
+        if p.required && !p.state.is_granted() {
+            hints.push(if mac { "Enable ${p.label} in System Settings → Privacy & Security." } else { p.action_target.clone() })
+        }
+    }
+    if trusted_count == 0 { hints.push(PAIR_HINT.clone()) }
+    else if hints.is_empty() && needed { step = .PairAndSpatial }
+    hints.push("Use telesthetic layout show to check your desk.")
+    OnboardingPlan { needed, step, os: if mac { "macos" } else { "linux" }, device_name: cfg.device_name.clone(),
+        auto_position_default: cfg.auto_position_default, permissions, hints }
+}
+
+pub fn write_onboarding_json(mut w: std.json.Writer, plan: OnboardingPlan) {
+    w.key("onboarding")
+    w.begin_object()
+    w.field("needed", plan.needed)
+    w.field("step", plan.step.slug())
+    w.field("step_index", plan.step.index())
+    w.key("permissions")
+    w.begin_array()
+    for p in plan.permissions {
+        w.begin_object()
+        w.field("id", p.id)
+        w.field("label", p.label)
+        w.field("required", p.required)
+        w.field("state", p.state.slug())
+        w.field("granted", p.state.is_granted())
+        w.field("detail", p.detail)
+        w.field("action_target", p.action_target)
+        w.end_object()
+    }
+    w.end_array()
+    w.field("hints", plan.hints)
+    w.end_object()
+}
+
+pub fn detected_displays(host: tele_host.LiveHost) -> Vec<tele_layout.DisplayRect> needs { tele_host.HostFfi } {
+    let rects = Vec.new<tele_layout.DisplayRect>()
+    if (try host.list_displays()) is .Ok(list) {
+        for d in list {
+            rects.push(tele_layout.DisplayRect { id: d.display_id, x: d.x, y: d.y, width: d.width, height: d.height,
+                scale_milli: d.scale_milli, refresh_mhz: d.refresh_mhz, is_virtual: d.is_virtual != 0 })
+        }
+    }
+    rects
+}
+
+priv fn milli_text(n: u32) -> str {
+    let whole = n / 1000
+    let fraction = n % 1000
+    if fraction == 0 { return "$whole" }
+    let digits = "${1000u32 + fraction}"
+    let end: u64 = if fraction % 100 == 0 { 2 } else if fraction % 10 == 0 { 3 } else { 4 }
+    "${whole}.${digits[1..end]}"
+}
+
+priv fn char_len(value: str) -> u64 {
+    let count: u64 = 0
+    for _ in value.chars() { count += 1 }
+    count
+}
+
+priv fn padded(value: str, width: u64) -> str {
+    let out = value.clone()
+    for _ in char_len(value)..width { out.push(" ") }
+    out
+}
+
+priv fn desk_map(displays: [tele_layout.DisplayRect]) -> str {
+    if displays.len() == 0 { return "No displays detected in this session." }
+    let sorted = displays.to_vec()
+    sorted.sort_by { a, b =>
+        if a.logical_x() != b.logical_x() { a.logical_x().cmp(b.logical_x()) }
+        else if a.logical_y() != b.logical_y() { a.logical_y().cmp(b.logical_y()) }
+        else { a.id.cmp(b.id) }
+    }
+    let min_y = sorted[0].logical_y()
+    for d in sorted { min_y = std.num.min(min_y, d.logical_y()) }
+    let rows = Vec.new<str>()
+    let left: u64 = 0
+    for i in 0..sorted.len() {
+        let d = sorted[i]
+        let title = if d.is_virtual { "Virtual #${d.id}" } else { "Display ${i + 1}" }
+        let rate = if d.refresh_mhz == 0 { "Hz unknown" } else { "${milli_text(d.refresh_mhz)}Hz" }
+        let metrics = "${d.width}×${d.height} · $rate · ${milli_text(d.effective_scale_milli())}×"
+        let width = std.num.max(char_len(metrics), std.num.clamp(d.logical_width() / 56, 22, 48).to_u64())
+        let height = std.num.clamp(d.logical_height() / 180, 4, 12).to_u64()
+        let top = std.num.min((d.logical_y().to_i64() - min_y.to_i64()) / 180, 10).to_u64()
+        let border = "──"
+        for _ in 0..width { border.push("─") }
+        let bottom = top + height
+        if rows.len() < bottom {
+            rows.reserve(bottom - rows.len())
+            while rows.len() < bottom { rows.push("") }
+        }
+        for y in 0..height {
+            let row = top + y
+            let label = if y == 1 { padded(title, width) } else if y == 2 { padded(metrics, width) }
+                else { padded("", width) }
+            let cell = if y == 0 { "╭${border}╮" } else if y == height - 1 { "╰${border}╯" }
+                else { "│ ${label} │" }
+            rows[row] = "${padded(rows[row], left)}$cell"
+        }
+        left += width + 6
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn toggle_text(enabled: bool) -> str { if enabled { "[● ON]" } else { "[○ OFF]" } }
+
+pub fn render_onboarding_summary(cfg: AppConfig, local_id: tele_proto.PeerId, displays: [tele_layout.DisplayRect],
+    plan: OnboardingPlan, ticket: Option<str>, already_complete: bool) -> str {
+    let lines = Vec.new<str>()
+    lines.push("Telesthetic  ·  ${cfg.device_name}  ·  ${plan.os}  ·  ${local_id.short_hex()}")
+    lines.push("● 1 Desk  ● 2 Permissions  ● 3 Pair & Flow\n")
+    lines.push(desk_map(displays))
+    lines.push("Auto-Position  ${toggle_text(cfg.auto_position_default)}    Menu bar  ${toggle_text(cfg.show_menubar_icon)}\n")
+    for p in plan.permissions {
+        let badge = match p.state { .Granted => "✓", .Missing => "!", _ => "○" }
+        lines.push("  $badge  ${padded(p.label, 22)}  ${padded(p.state.slug(), 11)}  ${p.detail}")
+        if p.required && !p.state.is_granted() {
+            lines.push(if plan.os == "macos" { "     Enable ${p.label} in System Settings → Privacy & Security." }
+                else { "     ${p.action_target}" })
+        }
+    }
+    if ticket is .Some(t) {
+        let preview = if t.len() > 48 { "${t[0..t.floor_char_boundary(48)]}…" } else { t.clone() }
+        lines.push("\nPairing ticket  $preview")
+    }
+    let sas = tele_proto.format_sas_code_grouped((peer_num_id(local_id) % 1000000).to_u32())
+    lines.push("SAS preview     $sas")
+    if plan.hints.contains(PAIR_HINT) { lines.push(PAIR_HINT.clone()) }
+    lines.push("")
+    lines.push(if already_complete { "Setup already complete. Run telesthetic setup --reset to start over." }
+        else if cfg.show_menubar_icon { "Telesthetic is ready — tucking quietly into your menu bar / tray." }
+        else { "Telesthetic is ready — running quietly in the background (run telesthetic menubar on to show the icon)." })
+    std.text.join(lines, "\n")
+}
+
+pub struct SetupOptions {
+    pub home: Option<str> = .None
+    pub name: Option<str> = .None
+    pub auto_position: Option<bool> = .None
+    pub non_interactive: bool = false
+    pub reset: bool = false
+}
+
+priv fn prompt_setup(message: str) -> str needs { std.sys.Stdio } fails { CoreError } {
+    let bytes = std.bytes.Bytes.with_capacity(4096)
+    try {
+        std.sys.Stdio.write_out(message)?
+        let _ = std.sys.Stdio.read_in(mut bytes)?
+        bytes.to_str()?.trim()
+    } catch { _ => fail CoreError.Config }
+}
+
+priv fn prompt_options(mut cfg: AppConfig, opts: SetupOptions) needs { std.sys.Stdio } fails { CoreError } {
+    if opts.name.is_none() {
+        let name = prompt_setup("Device Name [${cfg.device_name}]: ")?
+        if !name.is_empty() { cfg.device_name = name.clone() }
+    }
+    if opts.auto_position.is_none() {
+        let choices = if cfg.auto_position_default { "[Y/n]" } else { "[y/N]" }
+        loop {
+            let answer = std.text.ascii_lower_str(prompt_setup("Auto-Position $choices: ")?)
+            if answer.is_empty() { break }
+            if answer == "y" || answer == "yes" || answer == "n" || answer == "no" {
+                cfg.auto_position_default = answer.starts_with("y")
+                break
+            }
+        }
+    }
+}
+
+pub fn run_setup_cli(opts: SetupOptions) -> Result<str, CoreError>
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, tele_host.HostFfi, tele_net.IrohFfi } {
+    let .Ok(cfg) = try load_config(opts.home) else { return .Err(.Config) }
+    if opts.name is .Some(name) { cfg.device_name = name.clone() }
+    if opts.auto_position is .Some(v) { cfg.auto_position_default = v }
+    if opts.reset {
+        cfg.setup_completed = false
+        if (try save_config(cfg)).is_err() { return .Err(.Storage) }
+        return .Ok("Setup reset. Run telesthetic setup to start again.")
+    }
+    let .Ok(host) = try tele_host.LiveHost.init(true) else { return .Err(.Host) }
+    let caps = host.capabilities()
+    let displays = detected_displays(host)
+    host.close_quiet()
+    let .Ok(trust) = try load_trust(cfg.home_dir) else { return .Err(.Storage) }
+    let info = match try local_ticket(cfg.home_dir, cfg.enable_ble) {
+        .Ok(value) => move value,
+        .Err(e) => return .Err(e),
+    }
+    let (id, ticket, ble) = info
+    let complete = cfg.setup_completed && opts.name.is_none() && opts.auto_position.is_none()
+    if !complete {
+        if !opts.non_interactive && std.sys.Stdio.is_tty(0) {
+            if (try prompt_options(mut cfg, opts)).is_err() { return .Err(.Config) }
+        }
+        cfg.setup_completed = true
+        if (try save_config(cfg)).is_err() { return .Err(.Storage) }
+    }
+    let plan = build_onboarding_plan(cfg, caps, ble, trust.len(), local_os_kind())
+    .Ok(render_onboarding_summary(cfg, id, displays, plan, .Some(ticket), complete))
+}

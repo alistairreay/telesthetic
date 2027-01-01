@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.telesthetic.app</string>
+    <key>CFBundleDisplayName</key>
+    <string>Telesthetic</string>
+    <key>CFBundleName</key>
+    <string>Telesthetic</string>
+    <key>CFBundleExecutable</key>
+    <string>telesthetic</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@BUILD_VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_telesthetic._udp</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Telesthetic uses Bluetooth Low Energy to discover nearby devices, estimate proximity and keep input moving during Wi-Fi interruptions.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Optional spatial auto-positioning uses your microphone to measure distances between devices with ultrasonic signals (18.5–21.5 kHz) designed to be inaudible.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Telesthetic uses _telesthetic._udp for LAN peer discovery and direct QUIC transport to share input, files and displays with paired devices.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Telesthetic captures the selected window for Window Teleport or a display for Away-from-Desk streaming to a paired device.</string>
+</dict>
+</plist>

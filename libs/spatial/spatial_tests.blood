@@ -1,0 +1,447 @@
+namespace tele_spatial
+
+priv fn noise(n: u64, seed: u64) -> Vec<f32> {
+    let state = seed
+    let xs = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        state = (state * 48271) % 2147483647
+        xs.push((state.to_f64() / 2147483647.0 - 0.5).to_f32() * 0.01)
+    }
+    xs
+}
+
+// Independent time-domain Hann-windowed sinc delay, with 48 samples
+// of margin before each simulated arrival.
+priv fn inject(mut xs: Vec<f32>, chirp: [f32], delay: f64) {
+    let base = delay.to_u64()
+    for k in 0u64..97u64 {
+        let t = (base + k).to_f64() - 48.0 - delay
+        let x = PI * t
+        let sinc = if std.f64.abs(x) < 1e-10 { 1.0 } else { std.f64.sin(x) / x }
+        let coefficient = (sinc * hann(k, 96)).to_f32()
+        for i in 0u64..chirp.len() {
+            xs[base + i + k - 48] += coefficient * chirp[i]
+        }
+    }
+}
+
+test "windowed sweep has silent endpoints and ultrasonic energy" {
+    let a = generate_chirp(0, 48000, 40, 0.8)
+    let b = generate_chirp(1, 48000, 40, 0.8)
+    let c = generate_chirp(2, 48000, 40, 0.8)
+    assert a.len() == 1920
+    assert a[0] == 0.0 && a[a.len() - 1] == 0.0
+    let bins = spectrum(a, 4096)
+    let total = 0.0f64
+    let band = 0.0f64
+    let audible = 0.0f64
+    let ab = 0.0f64
+    let ac = 0.0f64
+    let aa = 0.0f64
+    for i in 0u64..a.len() {
+        ab += a[i].to_f64() * b[i].to_f64()
+        ac += a[i].to_f64() * c[i].to_f64()
+        aa += a[i].to_f64() * a[i].to_f64()
+    }
+    for i in 0u64..=2048u64 {
+        let hz = i.to_f64() * 48000.0 / 4096.0
+        total += power(bins[i])
+        if hz >= 18500.0 && hz <= 21500.0 { band += power(bins[i]) }
+        if hz < 17000.0 { audible += power(bins[i]) }
+    }
+    assert std.f64.abs(bins[0].re) / a.len().to_f64() < 1e-7
+    assert band > total * 0.95
+    assert audible < total * 1e-7
+    assert std.f64.abs(ab) < aa * 0.2
+    assert std.f64.abs(ac) < aa * 0.05
+}
+
+priv fn interfere(mut xs: Vec<f32>) {
+    for i in 0u64..xs.len() {
+        let phase = 2.0 * PI * 400.0 * i.to_f64() / 48000.0
+        xs[i] += (4.0 * (std.f64.sin(phase) + std.f64.sin(3.0 * phase))).to_f32()
+    }
+}
+
+priv fn simulate_range(metres: f64) -> TwrResult { range_buffer(metres, false) }
+
+priv fn range_buffer(metres: f64, tones: bool) -> TwrResult {
+    let a = generate_chirp(0, 48000, 20, 0.8)
+    let b = generate_chirp(1, 48000, 20, 0.8)
+    let rx_a = noise(4096, 73)
+    let rx_b = noise(4096, 91)
+    let flight = metres * 48000.0 / SPEED_OF_SOUND_MPS
+    let skew = 0.015 * 48000.0
+    let aa = 100.25f64
+    let ba = aa + flight + skew
+    let bb = ba + 1400.0
+    let ab = bb + flight - skew
+    inject(mut rx_a, a, aa)
+    inject(mut rx_a, b, ab)
+    inject(mut rx_b, a, ba)
+    inject(mut rx_b, b, bb)
+    if tones {
+        interfere(mut rx_a)
+        interfere(mut rx_b)
+    }
+    let p = matched_filter_detect(rx_a, a)
+    let q = matched_filter_detect(rx_b, a)
+    let r = matched_filter_detect(rx_b, b)
+    let s = matched_filter_detect(rx_a, b)
+    assert p.valid && q.valid && r.valid && s.valid
+    assert std.f64.abs(p.sample_index - aa) < 0.05
+    assert std.f64.abs(q.sample_index - ba) < 0.05
+    assert std.f64.abs(r.sample_index - bb) < 0.05
+    assert std.f64.abs(s.sample_index - ab) < 0.05
+    compute_twr_from_samples(p.sample_index, q.sample_index, r.sample_index, s.sample_index,
+        48000, 0.0, s.snr_db, q.snr_db)
+}
+
+test "BeepBeep cancels 15 ms clock offset" {
+    for d in [0.65f64, 1.40f64] {
+        let range = simulate_range(d)
+        assert range.valid
+        assert std.f64.abs(range.distance_m - d) <= 0.02
+    }
+}
+
+test "reject silence, noise and invalid timing" {
+    let a = generate_chirp(0, 48000, 20, 0.8)
+    assert !matched_filter_detect(noise(2048, 32), a).valid
+    assert !matched_filter_detect(Vec.filled(1024, 0.0f32), a).valid
+    assert !compute_twr_distance_m(0.0, 0.0, 0.1, 0.2, 0.0, 32.0, 32.0).valid
+    assert !compute_twr_distance_m(0.0, 0.0, 0.1, 0.1, 0.0, 32.0, 32.0).valid
+    assert !compute_twr_distance_m(0.0, 0.0, 0.1, 0.106, 0.0, 11.0, 32.0).valid
+}
+
+priv fn simulate_angle(degrees: f64) -> AoaResult {
+    angle_buffer(degrees, 0.16, 1024, false)
+}
+
+priv fn angle_buffer(degrees: f64, spacing: f64, frames: u64, tones: bool) -> AoaResult {
+    let duration = if frames == 512 { 7u32 } else { 16u32 }
+    let chirp = generate_chirp(3, 48000, duration, 0.8)
+    let left = noise(frames, 17)
+    let right = noise(frames, 29)
+    let delay = 48000.0 * spacing * std.f64.sin(degrees * PI / 180.0) / SPEED_OF_SOUND_MPS
+    inject(mut left, chirp, 100.0 + delay)
+    inject(mut right, chirp, 100.0)
+    if tones {
+        interfere(mut left)
+        interfere(mut right)
+    }
+    let stereo: Vec<f32> = []
+    for i in 0u64..frames {
+        stereo.push(left[i])
+        stereo.push(right[i])
+    }
+    estimate_stereo_azimuth_deg(stereo, 48000, spacing)
+}
+
+test "stereo bearing follows signed inter-microphone delay" {
+    for angle in [-70.0f64, -45.0f64, -12.0f64, 0.0f64, 45.0f64, 65.0f64] {
+        let result = simulate_angle(angle)
+        assert result.valid
+        assert std.f64.abs(result.azimuth_deg - angle) <= 8.0
+    }
+}
+
+priv fn frame(timestamp_us: u64, yaw: f32) -> ImuSample {
+    ImuSample { timestamp_us, valid_mask: 3, accel_z: 9.81, gyro_z: yaw }
+}
+
+priv fn right_layout() -> LayoutSolver {
+    LayoutSolver {
+        auto_position_enabled: true,
+        placement: Placement { edge: .Right, xy_m: Vec2 { x: 0.65, y: 0.0 }, offset_ratio: 0.0 }
+    }
+}
+
+test "tablet pickup, interrupted settling and acoustic relocation" {
+    let m = MotionMonitor { peer_id: 7, auto_position_enabled: true }
+    let solver = right_layout()
+    assert m.observe_imu(frame(0, 0.0)) is .None
+    assert m.observe_imu(frame(50000, -1.0)) is .None
+    assert m.state == .Moving
+    assert m.observe_imu(frame(100000, 0.0)) is .None
+    assert m.state == .Settling
+    assert m.observe_imu(frame(200000, -1.0)) is .None
+    assert m.state == .Moving
+    assert m.observe_imu(frame(250000, 0.0)) is .None
+    assert m.observe_imu(frame(649999, 0.0)) is .None
+    let event = m.observe_imu(frame(650000, 0.0))
+    assert m.state == .Stationary
+    assert m.observe_imu(frame(700000, 0.0)) is .None
+    assert event is .TriggerUltrasonicRanging(_)
+    if event is .TriggerUltrasonicRanging(cue) {
+        assert cue.yaw_rad < 0.0
+        let range = simulate_range(0.65)
+        let bearing = simulate_angle(-72.0)
+        let relocation = Observation { range, bearing, motion: .Some(cue) }
+        assert solver.placement.edge == .Right
+        assert !solver.observe(relocation)
+        assert solver.placement.edge == .Right
+        let followup = Observation { range, bearing: simulate_angle(-71.0) }
+        assert solver.observe(followup)
+        assert solver.placement.edge == .Left
+        assert solver.placement.xy_m.x < -0.45
+        let outlier = Observation { range, bearing: simulate_angle(71.0) }
+        assert !solver.observe(outlier)
+        assert solver.placement.edge == .Left
+        assert !solver.observe(relocation)
+        assert !solver.observe(outlier)
+        solver.auto_position_enabled = false
+        let before = solver.placement.xy_m.x
+        assert !solver.observe(outlier)
+        assert !solver.observe(outlier)
+        assert solver.placement.xy_m.x == before
+        solver.place_manual(right_layout().placement)
+        assert !solver.observe(relocation)
+        assert solver.placement.edge == .Right
+    }
+    m.auto_position_enabled = false
+    assert m.observe_imu(frame(800000, 1.0)) is .None
+    assert m.observe_imu(frame(900000, 0.0)) is .None
+    assert m.observe_imu(frame(1300000, 0.0)) is .None
+    assert m.state == .Stationary
+}
+
+test "desk bump and angular boundary do not flap, two clear bearings switch" {
+    let m = MotionMonitor { peer_id: 3, auto_position_enabled: true }
+    assert m.observe_imu(frame(0, 0.0)) is .None
+    assert m.observe_imu(ImuSample { accel_x: 0.08, ..frame(20000, 0.02) }) is .None
+    assert m.state == .Stationary
+    let solver = right_layout()
+    let range = TwrResult { valid: true, confidence: 0.9, distance_m: 0.66 }
+    let bearing = AoaResult { valid: true, confidence: 0.9, azimuth_deg: 44.0 }
+    let marginal = Observation { range, bearing }
+    assert solver.observe(marginal)
+    assert solver.placement.edge == .Right
+    let _ = solver.observe(marginal)
+    assert solver.placement.edge == .Right
+    let top = Observation { range, bearing: AoaResult { azimuth_deg: 5.0, ..bearing }, behind: true }
+    assert !solver.observe(top)
+    assert solver.observe(top)
+    assert solver.placement.edge == .Top
+    let bottom = Observation { range, bearing: AoaResult { azimuth_deg: 5.0, ..bearing } }
+    assert !solver.observe(bottom)
+    assert solver.observe(bottom)
+    assert solver.placement.edge == .Bottom
+}
+
+test "BLE triggers only for this peer and preserves direction without audio" {
+    let m = MotionMonitor { peer_id: 7, auto_position_enabled: true }
+    let first = BleRssiSample { peer_id: 7, rssi_dbm: -70.0, timestamp_us: 0 }
+    assert m.observe_ble(first) is .None
+    let near = BleRssiSample { peer_id: 7, rssi_dbm: -59.0, timestamp_us: 100000 }
+    assert m.observe_ble(BleRssiSample { peer_id: 1, ..near }) is .None
+    assert m.state == .Stationary
+    assert m.observe_ble(near) is .None
+    assert m.state == .Moving
+    assert m.observe_ble(BleRssiSample { timestamp_us: 200000, ..near }) is .None
+    assert m.observe_ble(BleRssiSample { timestamp_us: 600000, ..near }) is .TriggerUltrasonicRanging(_)
+    let solver = right_layout()
+    assert solver.observe(Observation { rssi_dbm: .Some(near.rssi_dbm) })
+    assert solver.placement.source == .Ble
+    assert solver.placement.edge == .Right
+    assert std.f64.abs(solver.placement.xy_m.x - 0.7375) < 1e-6
+}
+
+test "gravity, sliding energy, lateral integration and lid transitions" {
+    let m = MotionMonitor { peer_id: 5, auto_position_enabled: true }
+    let s = ImuSample { timestamp_us: 0, accel_x: 9.81, valid_mask: 5, lid_angle_deg: 90.0 }
+    assert m.observe_imu(s) is .None
+    assert m.orientation == .Landscape && m.lid == .Open
+    assert m.observe_imu(ImuSample { timestamp_us: 50000, accel_x: 12.0, ..s }) is .None
+    assert m.accel_rms > 0.45 && m.accel_variance > 0.0
+    assert m.state == .Moving && m.cue.lateral_m > 0.0
+    for i in 1u64..8u64 {
+        let upright = ImuSample { timestamp_us: i * 100000, accel_y: 9.81, valid_mask: 5, lid_angle_deg: 0.0 }
+        assert m.observe_imu(upright) is .None
+    }
+    assert m.orientation == .Portrait && m.cue.tilted
+    assert m.lid == .Closed && m.cue.lid_closed
+    assert m.observe_imu(ImuSample { timestamp_us: 800000, valid_mask: 4, lid_angle_deg: 95.0 }) is .None
+    assert m.lid == .Open && m.cue.lid_opened
+    let inverted = MotionMonitor { peer_id: 6, auto_position_enabled: true }
+    assert inverted.observe_imu(ImuSample { accel_z: -9.81, ..frame(0, 0.0) }) is .None
+    assert inverted.orientation == .Inverted
+}
+
+test "strong acoustics require movement for an immediate edge switch" {
+    let solver = right_layout()
+    let range = compute_twr_distance_m(0.0, 0.0, 0.1, 0.104, 0.0, 32.0, 34.0)
+    let bearing = AoaResult { valid: true, confidence: 0.95, azimuth_deg: -80.0 }
+    assert !solver.observe(Observation { range, bearing })
+    assert solver.placement.edge == .Right
+    solver.place_manual(right_layout().placement)
+    let motion = MotionCue { lateral_m: -0.5 }
+    assert solver.observe(Observation { range, bearing, motion: .Some(motion) })
+    assert solver.placement.edge == .Left
+}
+
+test "stereo silence and unrelated channels have no reliable direction" {
+    assert !estimate_stereo_azimuth_deg(Vec.filled(2048, 0.0f32), 48000, 0.16).valid
+    assert !estimate_stereo_azimuth_deg(noise(2048, 172), 48000, 0.16).valid
+}
+
+test "audible interference leaves range and bearing intact" {
+    let range = range_buffer(0.65, true)
+    assert range.valid && std.f64.abs(range.distance_m - 0.65) <= 0.02
+    let bearing = angle_buffer(-45.0, 0.12, 1024, true)
+    assert bearing.valid && std.f64.abs(bearing.azimuth_deg + 45.0) <= 8.0
+}
+
+test "bearing is stable across microphone spacings and frame counts" {
+    for frames in [512u64, 1024u64, 4096u64] {
+        assert !estimate_stereo_azimuth_deg(noise(2 * frames, 172), 48000, 0.16).valid
+        for spacing in [0.06f64, 0.12f64, 0.16f64] {
+            for angle in [-45.0f64, 45.0f64] {
+                let b = angle_buffer(angle, spacing, frames, false)
+                assert b.valid && std.f64.abs(b.azimuth_deg - angle) <= 8.0
+            }
+        }
+    }
+}
+
+test "large uptime and calm BLE do not fabricate yaw or end active motion" {
+    let m = MotionMonitor.new(7, true)
+    let start = 1000000000u64
+    assert m.observe_imu(frame(start, 1.0)) is .None
+    assert m.state == .Moving && m.cue.yaw_rad == 0.0
+    let calm = BleRssiSample { peer_id: 7, rssi_dbm: -60.0, timestamp_us: start + 50000 }
+    assert m.observe_ble(calm) is .None
+    assert m.state == .Moving
+    assert m.observe_imu(frame(start + 100000, 1.0)) is .None
+    assert m.cue.yaw_rad > 0.0
+    assert m.observe_ble(BleRssiSample { timestamp_us: start + 249999, ..calm }) is .None
+    assert m.state == .Moving
+    assert m.observe_ble(BleRssiSample { timestamp_us: start + 250000, ..calm }) is .None
+    assert m.state == .Settling
+}
+
+test "coordinator isolates motion and placement toggles" {
+    let c = SpatialCoordinator.new()
+    let xy = Vec2 { x: 0.65, y: 0.0 }
+    assert c.register_peer(1, .Right, xy, true)
+    assert c.register_peer(2, .Right, xy, true)
+    assert !c.register_peer(1, .Left, xy, false)
+    assert c.placement(3) is .None
+    assert c.set_auto_position(2, false)
+    for id in [1u64, 2u64] {
+        assert c.observe_imu(id, frame(0, 1.0)) is .None
+        assert c.observe_imu(id, frame(50000, 0.0)) is .None
+    }
+    assert c.observe_imu(1, frame(450000, 0.0)) is .TriggerUltrasonicRanging(_)
+    assert c.observe_imu(2, frame(450000, 0.0)) is .None
+    let obs = Observation { rssi_dbm: .Some(-59.0) }
+    assert c.observe_spatial(1, obs)
+    assert !c.observe_spatial(2, obs)
+    let .Some(first) = c.placement(1) else {
+        assert false
+        return
+    }
+    let .Some(second) = c.placement(2) else {
+        assert false
+        return
+    }
+    assert first.xy_m.x > second.xy_m.x && second.xy_m.x == xy.x
+    assert c.set_auto_position(1, false)
+    assert c.set_auto_position(2, true)
+    assert !c.observe_spatial(1, obs)
+    assert c.observe_spatial(2, obs)
+    let sample = BleRssiSample { peer_id: 2, timestamp_us: 500000, rssi_dbm: -60.0 }
+    assert c.observe_ble(sample) is .None
+    assert c.observe_ble(BleRssiSample { timestamp_us: 600000, rssi_dbm: -80.0, ..sample }) is .None
+    assert c.observe_ble(BleRssiSample { timestamp_us: 700000, rssi_dbm: -80.0, ..sample }) is .None
+    assert c.observe_ble(BleRssiSample { timestamp_us: 1100000, rssi_dbm: -80.0, ..sample }) is .TriggerUltrasonicRanging(_)
+}
+
+test "diagonal pickup settles, crosses the desk and resists jitter and bumps" {
+    let solver = LayoutSolver.new(.Right, Vec2 { x: 0.65, y: 0.0 }, true)
+    let right = Observation { range: simulate_range(0.65), bearing: simulate_angle(45.0) }
+    assert solver.observe(right)
+    assert solver.placement.edge == .Right
+    let m = MotionMonitor.new(7, true)
+    assert m.observe_imu(frame(0, 0.0)) is .None
+    assert m.observe_imu(frame(50000, -1.0)) is .None
+    assert m.state == .Moving
+    assert m.observe_imu(frame(100000, 0.0)) is .None
+    assert m.state == .Settling
+    assert m.observe_imu(frame(499999, 0.0)) is .None
+    let event = m.observe_imu(frame(500000, 0.0))
+    assert event is .TriggerUltrasonicRanging(_)
+    if event is .TriggerUltrasonicRanging(cue) {
+        let range = simulate_range(0.72)
+        let bearing = simulate_angle(-45.0)
+        assert range.valid && bearing.valid
+        assert std.f64.abs(range.distance_m - 0.72) <= 0.02
+        let moved = solver.observe(Observation { range, bearing, motion: .Some(cue) })
+        if !moved { assert solver.observe(Observation { range, bearing }) }
+        assert solver.placement.edge == .Left
+        assert m.observe_imu(ImuSample { accel_x: 0.08, ..frame(520000, 0.02) }) is .None
+        assert m.state == .Stationary
+        assert !solver.observe(Observation { range, bearing })
+        for angle in [-29.0f64, -29.0f64, -31.0f64, -30.0f64, -29.0f64] {
+            let _ = solver.observe(Observation { range, bearing: AoaResult { azimuth_deg: angle, ..bearing } })
+            assert solver.placement.edge == .Left
+        }
+        solver.set_auto_position(false)
+        let before = solver.placement
+        assert !solver.observe(right)
+        assert !solver.observe(right)
+        assert solver.placement.edge == .Left && solver.placement.xy_m.x == before.xy_m.x
+    }
+}
+
+test "angular hysteresis is symmetric across the thirty degree sector" {
+    let solver = right_layout()
+    let range = TwrResult { valid: true, distance_m: 0.7, confidence: 0.95 }
+    let bearing = AoaResult { valid: true, confidence: 0.95 }
+    for angle in [20.0f64, 29.0f64, 29.0f64, 20.0f64] {
+        assert !solver.observe(Observation { range, bearing: AoaResult { azimuth_deg: angle, ..bearing } })
+    }
+    let bottom = Observation { range, bearing: AoaResult { azimuth_deg: 19.0, ..bearing } }
+    assert !solver.observe(bottom)
+    assert solver.observe(bottom)
+    assert solver.placement.edge == .Bottom
+    for angle in [31.0f64, 31.0f64, 40.0f64, 40.0f64] {
+        assert !solver.observe(Observation { range, bearing: AoaResult { azimuth_deg: angle, ..bearing } })
+    }
+    let left = Observation { range, bearing: AoaResult { azimuth_deg: -41.0, ..bearing } }
+    assert !solver.observe(left)
+    assert solver.observe(left)
+    assert solver.placement.edge == .Left
+}
+
+test "gain, alternate sample rate and endfire" {
+    assert generate_chirp(0, 96000, 10, -0.1).is_empty()
+    assert generate_chirp(0, 96000, 10, 0.0).is_empty()
+    let chirp = generate_chirp(0, 96000, 10, 1.0)
+    let loud = generate_chirp(0, 96000, 10, 2.0)
+    for i in 0u64..chirp.len() { assert chirp[i] == loud[i] }
+    let rx = noise(2048, 31)
+    inject(mut rx, chirp, 127.25)
+    let detection = matched_filter_detect_at(rx, chirp, 96000)
+    assert detection.valid && std.f64.abs(detection.sample_index - 127.25) < 0.1
+    for angle in [-90.0f64, 90.0f64] {
+        let bearing = simulate_angle(angle)
+        assert bearing.valid && std.f64.abs(bearing.azimuth_deg - angle) <= 8.0
+    }
+}
+
+test "bearing confidence stays consistent with capture length" {
+    let reference = angle_buffer(45.0, 0.12, 1024, false)
+    for frames in [512u64, 4096u64] {
+        let b = angle_buffer(45.0, 0.12, frames, false)
+        assert std.f64.abs(b.confidence - reference.confidence) < 0.1
+    }
+}
+
+test "desk edge codes and sound speed" {
+    let left = Edge.Left
+    let top = Edge.Top
+    assert left.to_u8() == 0 && left.opposite().to_u8() == 1
+    assert top.to_u8() == 2 && top.opposite().to_u8() == 3
+    assert std.f64.abs(speed_of_sound_mps(20.0) - 343.42) < 1e-9
+}

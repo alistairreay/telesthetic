@@ -1,0 +1,364 @@
+namespace tele_stream
+
+test "lossless edge tiles and sparse updates" {
+    let enc = TileEncoder.new()
+    let dec = TileDecoder.new()
+    let img = Vec.filled<u8>(35 * 33 * 4, 255)
+    let key = enc.encode_frame(img, 35, 33, false)?
+    assert key.dirty_tiles == 9
+    assert dec.decode_frame(key.bytes)? == img
+    let still = enc.encode_frame(img, 35, 33, false)?
+    assert still.dirty_tiles == 0
+    assert dec.decode_frame(still.bytes)? == img
+    img[img.len() - 1] = 0
+    let sparse = enc.encode_frame(img, 35, 33, false)?
+    assert sparse.dirty_tiles == 1
+    assert sparse.bytes.len() * 5 < img.len()
+    assert dec.decode_frame(sparse.bytes)? == img
+    for i in 0..img.len() { img[i] = (i % 251).to_u8() }
+    let motion = enc.encode_frame(img, 35, 33, false)?
+    assert motion.dirty_tiles == 9
+    assert dec.decode_frame(motion.bytes)? == img
+    for i in 0..img.len() { img[i] = img[i] ^ 127 }
+    let xor_frame = enc.encode_frame(img, 35, 33, false)?
+    assert xor_frame.bytes[17] == 2
+    let dst = Vec.filled<u8>(img.len(), 0)
+    assert dec.decode_into(xor_frame.bytes, mut dst).is_ok()
+    assert dst == img
+}
+
+test "reject truncated or inconsistent tiles without changing state" {
+    let enc = TileEncoder.new()
+    let dec = TileDecoder.new()
+    let img = Vec.filled<u8>(1024, 42)
+    let key = enc.encode_frame(img, 16, 16, true)?
+    img[0] = 11
+    let delta = enc.encode_frame(img, 16, 16, false)?
+    assert dec.decode_frame(delta.bytes).is_err()
+    for i in 0..key.bytes.len() {
+        assert dec.decode_frame(key.bytes.slice(0, i)).is_err()
+    }
+    for i in 0..21 {
+        let bad = key.bytes.clone()
+        bad[i] = bad[i] ^ 1
+        assert dec.decode_frame(bad).is_err()
+    }
+    let short = Vec.filled<u8>(1023, 0)
+    assert dec.decode_into(key.bytes, mut short).is_err()
+    assert dec.decode_frame(key.bytes).is_ok()
+    let extra = delta.bytes.clone()
+    extra.push(0)
+    assert dec.decode_frame(extra).is_err()
+    assert dec.decode_frame(delta.bytes)? == img
+}
+
+test "trendline ramps, backs off on persistent queue growth and recovers" {
+    let b = TrendlineBwe.new(10000, 5000)
+    for i in 0..120 {
+        b.on_packet_feedback(i * 10000, i * 10000 + 500)
+        b.on_packet_feedback(i * 10000 + 100, i * 10000 + 600)
+    }
+    let fast = b.estimated_bitrate_kbps()
+    assert fast > 20000
+    assert b.usage() == .Normal
+    for i in 0..30 { b.on_packet_feedback(1200000 + i * 10000, 1200500 + i * 16000) }
+    assert b.trend_slope() > 0.1
+    assert b.usage() == .Overusing
+    let slow = b.estimated_bitrate_kbps()
+    assert slow < fast
+    let draining = false
+    for i in 0..30 {
+        b.on_packet_feedback(1500000 + i * 10000, 1680500 + i * 4000)
+        if b.usage() == .Underusing { draining = true }
+    }
+    assert draining
+    for i in 180..900 { b.on_packet_feedback(i * 10000, i * 10000 + 500) }
+    assert b.usage() == .Normal
+    assert b.estimated_bitrate_kbps() == 60000
+    b.on_loss_report(0, true)
+    assert b.estimated_bitrate_kbps() <= 8000
+    b.on_loss_report(70, false)
+    assert b.estimated_bitrate_kbps() < 8000
+}
+
+test "idle, pointer, scroll and motion responsiveness with hysteresis" {
+    let a = EncoderActuator.new()
+    let b = TrendlineBwe.new(30000, 5000)
+    let net = NetworkTelemetry {}
+    let idle = ContentMetrics {}
+    for _ in 0..12 { assert a.decide(idle, b, net).target_fps <= 10 }
+    let still = a.decide(idle, b, net)
+    assert still.target_fps == 1
+    assert still.target_bitrate_kbps <= 400
+    assert a.decide(ContentMetrics { pointer_velocity_px_s: 1 }, b, net).target_fps == 120
+    let scroll = ContentMetrics { scroll_velocity_px_s: 900 }
+    assert a.decide(scroll, b, net).content_kind == .TextScroll
+    assert a.decide(idle, b, net).content_kind == .TextScroll
+    let motion = ContentMetrics { dirty_tile_ratio_pm: 800 }
+    assert a.decide(motion, b, net).content_kind == .MotionVideo
+    for _ in 0..5 { assert a.decide(idle, b, net).target_fps == 120 }
+    assert a.decide(idle, b, net).target_fps <= 10
+    let loss = NetworkTelemetry { loss_permille: 60 }
+    assert a.decide(scroll, b, loss).request_idr
+    assert !a.decide(scroll, b, loss).request_idr
+    assert a.decide(scroll, b, net).request_idr
+    let overload = a.decide(motion, b, NetworkTelemetry { client_decode_us: 30000 })
+    assert overload.scale_percent < 100
+    assert overload.request_idr
+}
+
+test "keyframe paced across 16 ms with a two-packet burst" {
+    let p = FramePacer.new(8000, 2000, 0)
+    assert p.enqueue_frame(16000)
+    assert p.consume(2000, 0)
+    assert !p.consume(1, 0)
+    assert p.next_send_delay_us(1000, 0) == 1000
+    for i in 1..=14 {
+        assert !p.can_send(1000, i * 1000 - 1)
+        assert p.consume(1000, i * 1000)
+    }
+    assert p.available_bytes(20000) == 0
+    p.set_rate(4000, 20000)
+    assert p.enqueue_frame(3000)
+    assert p.consume(2000, 20000)
+    assert p.next_send_delay_us(1000, 20000) == 2000
+}
+
+test "reordering, duplicates, feedback, cooldown, retries and ring expiry" {
+    let s = MediaSender.new(7, 3)
+    let j = JitterBuffer.new(7)
+    let data = Vec.filled<u8>(2500, 23)
+    data[1234] = 99
+    let packets = s.packetize(1, .Hevc, 800, true, data)?
+    assert packets.len() == 3
+    for packet in packets { assert packet.len() <= 1120 }
+    j.push(packets[2], 1000)?
+    j.push(packets[0], 1001)?
+    j.push(packets[0], 1002)?
+    assert j.stats().duplicates == 1
+    assert j.play(1002).is_none()
+    let n = decode_nack(encode_nack(j.feedback(1002))?)?
+    assert n.missing.len() == 1 && n.missing[0] == 1
+    let r = s.handle_nack(n, 1003)
+    assert r.datagrams.len() == 1
+    assert (r.datagrams[0][2] & FLAG_RTX) != 0
+    assert s.handle_nack(n, 1004).datagrams.is_empty()
+    j.push(r.datagrams[0], 1005)?
+    let .Some(frame) = j.play(1005) else {
+        assert false
+        return
+    }
+    assert frame.bytes == data
+    j.push(packets[1], 1006)?
+    assert j.stats().late == 1
+    assert s.handle_nack(n, 4000).datagrams.len() == 1
+    assert s.handle_nack(n, 6000).datagrams.len() == 1
+    assert s.handle_nack(n, 8000).trigger_idr
+    assert s.packetize(2, .Hevc, 900, false, data).is_ok()
+    assert s.handle_nack(NackRequest { stream_id: 7, missing: [2], urgent_pli: false }, 9000).trigger_idr
+}
+
+test "large loss requests PLI and fresh IDR supersedes complete and partial frames" {
+    let s = MediaSender.new(1, 4)
+    let j = JitterBuffer.new(1)
+    let huge = s.packetize(1, .H264, 1, false, Vec.filled<u8>(40000, 0))?
+    j.push(huge[35], 10)?
+    let n = j.feedback(11)
+    assert n.urgent_pli && s.handle_nack(n, 11).trigger_idr
+    let p = s.packetize(2, .H264, 2, false, [4])?
+    j.push(p[0], 11)?
+    let key = s.packetize(3, .H264, 3, true, [5])?
+    j.push(key[0], 12)?
+    assert j.stats().dropped == 2
+    assert j.feedback(12).missing.is_empty()
+    assert !j.feedback(12).urgent_pli
+    assert j.play(12).is_some()
+    j.push(huge[0], 13)?
+    assert j.stats().late == 1
+}
+
+test "tail gap grace and adaptive playout" {
+    let s = MediaSender.new(2, 4)
+    let j = JitterBuffer.new(2)
+    let p = s.packetize(0, .TileNeon, 0, true, Vec.filled<u8>(1200, 5))?
+    j.push(p[0], 0)?
+    assert j.feedback(0).missing.is_empty()
+    assert j.feedback(2000).missing.len() == 1
+    j.push(p[1], 2100)?
+    assert j.play(2100).is_some()
+    for i in 1..40 {
+        let packet = s.packetize(i.to_u32(), .TileNeon, i * 10000, false, [1])?
+        let now = i * 10000 + if i >= 4 { 20000 } else { 0 }
+        j.push(packet[0], now)?
+        if i < 4 { assert j.stats().delay_us <= 2000 }
+        if i == 4 {
+            assert j.stats().delay_us >= 10000
+            assert j.play(now).is_none()
+        }
+        assert j.play(now + 30000).is_some()
+    }
+    assert j.stats().delay_us < 2000
+}
+
+test "slice and NACK reject bad fields, truncation and excess lengths" {
+    let sender = MediaSender.new(8, 2)
+    let packets = sender.packetize(1, .H264, std.u64.MAX, true, [1])?
+    let data = packets[0].clone()
+    assert decode_slice(data)?.header.capture_ts_us == std.u64.MAX
+    for i in 0..data.len() { assert decode_slice(data.slice(0, i)).is_err() }
+    for i in 0..4 {
+        let bad = data.clone()
+        bad[i] = 255
+        assert decode_slice(bad).is_err()
+    }
+    for i in 16..20 {
+        let bad = data.clone()
+        bad[i] = 255
+        assert decode_slice(bad).is_err()
+    }
+    data[19] = 0
+    assert decode_slice(data).is_err()
+    assert decode_slice(Vec.filled<u8>(1121, 0)).is_err()
+    let n = encode_nack(NackRequest { stream_id: 8, missing: [1, 2], urgent_pli: false })?
+    for i in 0..n.len() { assert decode_nack(n.slice(0, i)).is_err() }
+    for i in 0..4 {
+        let bad = n.clone()
+        bad[i] = 255
+        assert decode_nack(bad).is_err()
+    }
+    n[15] = 1
+    assert decode_nack(n).is_err()
+}
+
+test "teleport resize, coordinate mapping and drag back" {
+    let c = WindowTeleportController.new(1000)
+    let src = Rect { x: -400, y: 20, width: 800, height: 400 }
+    let proxy = Rect { x: 40, y: 50, width: 400, height: 200 }
+    c.approach(1, 2, .Right, src, 0)?
+    c.cancel()
+    assert c.state() == .Idle
+    assert c.cross(3, proxy, 1).is_err()
+    c.approach(1, 2, .Right, src, 1)?
+    let actions = c.cross(3, src, 2)?
+    assert actions.len() == 3
+    assert actions[0] == .Park(1)
+    assert actions[1] == .StartCapture { session_id: 3, window: 1 }
+    assert actions[2] == .OpenProxy { session_id: 3, peer: 2, bounds: src }
+    assert c.resize_proxy(4, proxy).is_err()
+    assert c.resize_proxy(3, proxy)?.len() == 1
+    let center = c.remap_remote_pointer(3, Point2i { x: 240, y: 150 })?
+    assert center == Point2i { x: 0, y: 220 }
+    assert c.remap_remote_pointer(3, Point2i { x: -1, y: -1 })? == Point2i { x: -400, y: 20 }
+    assert c.drag_back().len() == 2
+    assert c.state() is .Returning { .. }
+    let done = c.restore()
+    assert done.len() == 1 && done[0] == .Unpark { window: 1, bounds: src }
+    assert c.state() == .Idle
+}
+
+test "peer failure or missed heartbeat unparks exactly once" {
+    let c = WindowTeleportController.new(1000)
+    let src = Rect { x: 0, y: 0, width: 100, height: 50 }
+    for i in 0..3 {
+        c.approach(1, 2, .Left, src, 0)?
+        assert c.cross(3, src, 10).is_ok()
+        assert c.disconnect(4).is_empty()
+        c.heartbeat(3, 900)
+        c.heartbeat(4, 1800)
+        assert c.tick(1899).is_empty()
+        if i == 2 { assert c.drag_back().len() == 2 }
+        let actions = if i == 0 { c.disconnect(2) } else { c.tick(1900) }
+        assert actions.contains(.Unpark { window: 1, bounds: src })
+        assert c.state() == .Idle
+        assert c.restore().is_empty()
+    }
+}
+
+test "away mode negotiates distinct physical and virtual displays and tears down" {
+    let m = AwayDisplayManager.new()
+    let small = DisplayGeometry { width: 1280, height: 720 }
+    let big = DisplayGeometry { width: 2560, height: 1440, scale_percent: 200 }
+    assert m.register_peer(10)
+    assert m.register_peer(20)
+    assert m.subscribe(1, 10, .Physical, small).is_err()
+    assert m.set_away_from_desk(true, 1).is_empty()
+    assert m.subscribe(1, 10, .Physical, small)?.len() == 1
+    assert m.subscribe(2, 20, .VirtualHiDpi, big)?.len() == 1
+    assert m.subscribe(2, 10, .Physical, small).is_err()
+    assert m.stream_ready(1, big)?.contains(.Present { session_id: 1, geometry: big })
+    assert m.resize_viewport(1, big)?.is_empty()
+    assert m.stream_ready(2, small)?.contains(.MatchResolution { session_id: 2, viewport: big })
+    assert m.stream_ready(2, big)?.contains(.Present { session_id: 2, geometry: big })
+    assert m.resize_viewport(2, small)?.contains(.MatchResolution { session_id: 2, viewport: small })
+    assert m.disconnect(10, 2).len() == 1
+    assert m.session(1).is_none() && m.session(2).is_some()
+    assert m.subscribe(3, 10, .Physical, big).is_err()
+    assert m.set_away_from_desk(false, 3).len() == 1
+    assert m.session(2).is_none()
+    assert m.set_away_from_desk(false, 4).is_empty()
+}
+
+test "raw and XOR records reject every truncation, invalid runs and duplicate coordinates" {
+    let e = TileEncoder.new()
+    let d = TileDecoder.new()
+    let pixels = Vec.filled<u8>(17 * 4, 0)
+    for i in 0..pixels.len() { pixels[i] = i.to_u8() }
+    let key = e.encode_frame(pixels, 17, 1, true)?
+    assert key.bytes[17] == 0
+    for i in 0..key.bytes.len() { assert d.decode_frame(key.bytes.slice(0, i)).is_err() }
+    let dup = key.bytes.clone()
+    dup[85] = 0
+    assert d.decode_frame(dup).is_err()
+    let invalid = key.bytes.clone()
+    invalid[17] = 2
+    assert d.decode_frame(invalid).is_err()
+    invalid[17] = 0
+    invalid[19] = 63
+    assert d.decode_frame(invalid).is_err()
+    assert d.decode_frame(key.bytes)? == pixels
+    for byte in mut pixels { byte = byte ^ 31 }
+    let delta = e.encode_frame(pixels, 17, 1, false)?
+    assert delta.bytes[17] == 2
+    for i in 0..delta.bytes.len() { assert d.decode_frame(delta.bytes.slice(0, i)).is_err() }
+    for run in 0..256 {
+        if run == 15 { continue }
+        let bad = delta.bytes.clone()
+        bad[20] = run.to_u8()
+        assert d.decode_frame(bad).is_err()
+    }
+    assert d.decode_frame(delta.bytes)? == pixels
+}
+
+test "bounded playout escalates on eviction and resets after IDR" {
+    let j = JitterBuffer.new(7)
+    let s = MediaSender.new(7, 4)
+    for i in 0..10 {
+        let packets = s.packetize(i.to_u32(), .H264, i, false, [10])?
+        j.push(packets[0], i)?
+    }
+    assert j.stats().dropped == 4
+    assert j.feedback(11).urgent_pli
+    let key = s.packetize(10, .H264, 10, true, [12])?
+    j.push(key[0], 10)?
+    assert j.stats().dropped == 10
+    assert j.play(10).is_some()
+    assert j.stats().played == 1
+    assert !j.feedback(12).urgent_pli
+}
+
+test "maximum sequence, invalid extent and contradictory slice metadata" {
+    let j = JitterBuffer.new(8)
+    let h = SliceHeader { flags: 5, codec_id: .Hevc, stream_id: 8, frame_id: 4294967295,
+        slice_seq: 4294967295, slice_index: 0, slice_count: 1, capture_ts_us: std.u64.MAX }
+    let packet = encode_slice(h, [1])?
+    j.push(packet, std.u64.MAX)?
+    assert j.play(std.u64.MAX).is_some()
+    j.push(packet, std.u64.MAX)?
+    assert j.stats().late == 1
+    assert encode_slice(SliceHeader { flags: 1, slice_count: 2, ..h }, [1]).is_err()
+    let other = JitterBuffer.new(8)
+    let first = SliceHeader { slice_seq: 0, flags: 1, slice_count: 2, ..h }
+    other.push(encode_slice(first, [1])?, 0)?
+    let conflict = SliceHeader { capture_ts_us: 0, ..first }
+    assert other.push(encode_slice(conflict, [1])?, 0).is_err()
+}

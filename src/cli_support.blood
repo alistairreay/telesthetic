@@ -1,0 +1,157 @@
+namespace tele_core
+
+pub fn run_daemon_cli(config: AppConfig, once: bool) -> Result<str, CoreError>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+    let daemon = match try LiveDaemon.start(config) { .Ok(value) => move value, .Err(e) => return .Err(e) }
+    defer LiveDaemon.shutdown(move daemon)
+    if once {
+        let _ = daemon.step(25)
+        return .Ok(daemon.coord.build_ui_state_json())
+    }
+    daemon.run_until_quit()
+    .Ok("")
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    (try v.get(key)).ok() ?? std.json.Value.Null
+}
+
+priv fn label(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "unknown" }
+
+pub fn format_doctor_text(json: str) -> str {
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return "Invalid doctor report" }
+    let mask = (field(v, "capabilities_mask").as_u64() ?? 0).to_u32()
+    let bytes = [((mask >> shift) & 255).to_u8() for shift in [24u32, 16, 8, 0]]
+    let enabled = Vec.new<str>()
+    if field(v, "capabilities") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].as_bool() == .Some(true) { enabled.push(keys[i].clone()) }
+        }
+    }
+    let lines = Vec.new<str>()
+    lines.push("Telesthetic ${label(v, "version")}  ·  ${label(v, "os")} / ${label(v, "arch")}")
+    lines.push("Capabilities  0x${std.enc.hex_str(bytes)}")
+    lines.push(if enabled.is_empty() { "  None" } else { "  ${std.text.join(enabled, ", ")}" })
+    lines.push("BLE  ${label(v, "ble_status")}")
+    lines.push("Readiness")
+    if field(v, "readiness") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let state = if values[i].as_bool() == .Some(true) { "ready" } else { "unavailable" }
+            lines.push("  ${keys[i]}  $state")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn doctor_cli(as_json: bool) -> str needs { tele_host.HostFfi, tele_net.IrohFfi } {
+    let report = collect_doctor_report()
+    if as_json { report } else { format_doctor_text(report) }
+}
+
+priv fn cached_state(home: str) -> Option<str> needs { std.sys.Fs } {
+    let input: Option<str> = try std.sys.Fs.read_text("$home/state.json")
+    let .Some(json) = input else { return .None }
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return .None }
+    if (try tele_proto.PeerId.from_hex(label(v, "local_id"))).is_err() { return .None }
+    .Some(json)
+}
+
+priv fn cached_id(home: str) -> Option<tele_proto.PeerId> needs { std.sys.Fs } {
+    let .Some(json) = cached_state(home) else { return .None }
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return .None }
+    (try tele_proto.PeerId.from_hex(label(v, "local_id"))).ok()
+}
+
+pub fn local_ticket(home: str, enable_ble: bool) -> (tele_proto.PeerId, str, tele_net.BleStatus)
+    needs { std.sys.Fs, std.sys.Clock, tele_net.IrohFfi } fails { CoreError } {
+    if send_ctl_command(home, "ticket", 600) is .Some(ticket) {
+        if ticket == "ticket unavailable" { fail CoreError.Network }
+        let .Some(json) = cached_state(home) else { fail CoreError.Identity }
+        let .Ok(state) = try std.json.decode<std.json.Value>(json) else { fail CoreError.Identity }
+        let .Ok(id) = try tele_proto.PeerId.from_hex(label(state, "local_id")) else { fail CoreError.Identity }
+        let ble: tele_net.BleStatus = match label(state, "ble_status") {
+            "Ready" | "BleStatus.Ready" => .Ready,
+            "Off" | "BleStatus.Off" => .Off,
+            _ => .Error,
+        }
+        return (id, ticket.clone(), ble)
+    }
+    if (try std.sys.Fs.make_dir_all(home)).is_err() { fail CoreError.Storage }
+    let secret_key = load_identity(home)?
+    let cfg = tele_net.EndpointConfig { secret_key, enable_ble, enable_mdns: false, enable_relay: false }
+    let .Ok(ep) = try tele_net.IrohEndpoint.create(cfg) else { fail CoreError.Network }
+    defer ep.close_quiet()
+    let keys = ep.identity()
+    if secret_key.is_none() && (try save_identity(home, keys.secret_key)).is_err() { fail CoreError.Identity }
+    let .Ok(ticket) = try ep.export_ticket() else { fail CoreError.Network }
+    (keys.public_key, ticket, (try ep.ble_status()).ok() ?? tele_net.BleStatus.Error)
+}
+
+pub fn ticket_cli(directory: str) -> Result<str, CoreError> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, tele_net.IrohFfi } {
+    let home = resolve_home_dir(.Some(directory.clone()))
+    match try local_ticket(home, false) {
+        .Ok((id, ticket, _)) => .Ok("node_id: ${id.to_hex()}\nticket: $ticket"),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn offline(home: str) -> Coordinator needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let cfg = load_config(.Some(home.clone()))?
+    let id = cached_id(home)
+    if id.is_none() {
+        let trust = load_trust(home)?
+        let layout = load_layout(home, "")?
+        for n in layout.peers {
+            if (try tele_proto.PeerId.from_hex(n.peer_key)) is .Ok(key) {
+                if !trust.is_trusted(key) { id = .Some(key) }
+            }
+        }
+    }
+    let c = restore_coordinator(cfg, id ?? tele_proto.PeerId.zero())?
+    for p in mut c.layout.peers { p.online = false }
+    c
+}
+
+pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let response = send_ctl_command(home, "status", 600)
+    let json = response ?? cached_state(home) ?? ""
+    if json.is_empty() {
+        let .Ok(c) = try offline(home) else { return "{\"error\":\"cannot load offline state\"}" }
+        json = c.build_ui_state_json()
+    }
+    if as_json { return json.clone() }
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return "Invalid status" }
+    let state = if response.is_some() { "running" } else { "offline" }
+    let lines = Vec.new<str>()
+    lines.push("${label(v, "device_name")}  ·  $state")
+    lines.push("Node  ${label(v, "local_id")}")
+    lines.push("BLE  ${label(v, "ble_status")}    Away  ${std.text.show(field(v, "away"))}")
+    if response.is_some() && field(v, "pairing") is .Object { .. } {
+        lines.push("Pairing code  ${label(field(v, "pairing"), "sas")}")
+    }
+    if field(v, "peers") is .List { items } {
+        for i in 0..items.len() {
+            let p = items[i]
+            if field(p, "is_local").as_bool() == .Some(true) { continue }
+            let online = response.is_some() && field(p, "online").as_bool() == .Some(true)
+            let connection = if online { "online" } else { "offline" }
+            lines.push("  ${label(p, "name")}  $connection  ${label(p, "peer_key")}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn command_cli(home: str, cmd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if send_ctl_command(home, cmd, 600) is .Some(reply) { return reply.clone() }
+    let read = cmd == "layout show" || cmd == "away list"
+    if !read && !cmd.starts_with("menubar ") && !cmd.starts_with("layout snap ") && !cmd.starts_with("auto-position ") && !cmd.starts_with("revoke ") {
+        return "daemon unavailable"
+    }
+    let .Ok(c) = try offline(home) else { return "cannot load offline state" }
+    let result = handle_command(mut c, cmd, std.sys.Clock.now() / 1000)
+    if read || result != "ok" { return result }
+    if cmd.starts_with("menubar ") && (try save_config(c.config)).is_err() { return "cannot save config" }
+    if (try save_trust(home, c.trust)).is_err() || (try save_layout(home, c.layout)).is_err() ||
+        (try atomic_write("$home/state.json", c.build_ui_state_json())).is_err() { return "cannot save offline state" }
+    result
+}

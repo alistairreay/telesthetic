@@ -1,0 +1,155 @@
+namespace tele_net
+
+pub const TELE_IROH_OK: i32 = 0
+pub const TELE_IROH_ERR_ARG: i32 = -1
+pub const TELE_IROH_ERR_STATE: i32 = -2
+pub const TELE_IROH_ERR_IO: i32 = -3
+pub const TELE_IROH_ERR_AUTH: i32 = -4
+pub const TELE_IROH_ERR_FULL: i32 = -5
+pub const TELE_IROH_ERR_TIMEOUT: i32 = -6
+pub const TELE_IROH_ERR_NOTFOUND: i32 = -7
+pub const TELE_STREAM_CONTROL: u32 = 0
+pub const TELE_STREAM_CLIPBOARD: u32 = 1
+pub const TELE_STREAM_FILES: u32 = 2
+pub const TELE_STREAM_MEDIA_CTRL: u32 = 3
+pub const TELE_PATH_NONE: u32 = 0
+pub const TELE_PATH_DIRECT_IP: u32 = 1
+pub const TELE_PATH_RELAY: u32 = 2
+pub const TELE_PATH_BLE: u32 = 4
+pub const TELE_DISC_MDNS: u32 = 1
+pub const TELE_DISC_BLE: u32 = 2
+pub const TELE_DISC_MANUAL: u32 = 3
+pub const TELE_EV_NONE: u32 = 0
+pub const TELE_EV_PEER_DISCOVERED: u32 = 1
+pub const TELE_EV_PEER_CONNECTED: u32 = 2
+pub const TELE_EV_PEER_DISCONNECTED: u32 = 3
+pub const TELE_EV_DATAGRAM: u32 = 4
+pub const TELE_EV_STREAM_DATA: u32 = 5
+pub const TELE_EV_PATH_CHANGED: u32 = 6
+pub const TELE_EV_BLE_STATE: u32 = 7
+
+pub const TELE_BLE_OFF: i32 = 0
+pub const TELE_BLE_READY: i32 = 1
+pub const TELE_BLE_ERROR: i32 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct TeleIrohConfig {
+    pub secret_key: [u8; 32],
+    pub has_secret_key: u8,
+    pub enable_ble: u8,
+    pub enable_mdns: u8,
+    pub enable_relay: u8,
+    pub udp_port: u16,
+    pub _pad0: u16,
+    pub max_datagram_bytes: u32,
+    pub _pad1: u32,
+}
+
+pub fn TeleIrohConfig.zero() -> TeleIrohConfig {
+    TeleIrohConfig {
+        secret_key: [0; 32],
+        has_secret_key: 0,
+        enable_ble: 0,
+        enable_mdns: 0,
+        enable_relay: 0,
+        udp_port: 0,
+        _pad0: 0,
+        max_datagram_bytes: 0,
+        _pad1: 0,
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TeleIrohIdentity {
+    pub secret_key: [u8; 32],
+    pub public_key: [u8; 32],
+}
+
+pub fn TeleIrohIdentity.zero() -> TeleIrohIdentity {
+    TeleIrohIdentity {
+        secret_key: [0; 32],
+        public_key: [0; 32],
+    }
+}
+
+@repr(C)
+pub struct TeleIrohPeerStats {
+    pub peer_id: [u8; 32],
+    pub path_mask: u32,
+    pub rtt_us: u32,
+    pub jitter_us: u32,
+    pub loss_ppm: u32,
+    pub ble_rssi_dbm: i32,
+    pub tx_datagrams: u32,
+    pub rx_datagrams: u32,
+    pub _pad0: u32,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub connected: u8,
+    pub away_from_desk: u8,
+    pub _pad1: [u8; 6],
+}
+
+pub fn TeleIrohPeerStats.zero() -> TeleIrohPeerStats {
+    TeleIrohPeerStats {
+        peer_id: [0; 32],
+        path_mask: 0,
+        rtt_us: 0,
+        jitter_us: 0,
+        loss_ppm: 0,
+        ble_rssi_dbm: 0,
+        tx_datagrams: 0,
+        rx_datagrams: 0,
+        _pad0: 0,
+        bytes_tx: 0,
+        bytes_rx: 0,
+        connected: 0,
+        away_from_desk: 0,
+        _pad1: [0; 6],
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TeleIrohEvent {
+    pub kind: u32,
+    pub channel: u32,
+    pub peer_id: [u8; 32],
+    pub rssi_dbm: i32,
+    pub rtt_us: u32,
+    pub payload_len: u32,
+    pub _pad: u32,
+    pub timestamp_us: u64,
+}
+
+pub fn TeleIrohEvent.zero() -> TeleIrohEvent {
+    TeleIrohEvent {
+        kind: 0,
+        channel: 0,
+        peer_id: [0; 32],
+        rssi_dbm: 0,
+        rtt_us: 0,
+        payload_len: 0,
+        _pad: 0,
+        timestamp_us: 0,
+    }
+}
+
+pub shareable extern service IrohFfi {
+    fn create(cfg: TeleIrohConfig, mut out_id: TeleIrohIdentity) -> u32 = "tele_iroh_create"
+    fn destroy(handle: u32) -> i32 = "tele_iroh_destroy"
+    fn local_id(handle: u32, mut out_id: [u8]) -> i32 = "tele_iroh_local_id"
+    fn export_ticket(handle: u32, mut out_buf: [u8]) -> i32 = "tele_iroh_export_ticket"
+    fn connect_ticket(handle: u32, ticket: [u8], mut out_peer_id: [u8]) -> i32 = "tele_iroh_connect_ticket"
+    fn connect_peer(handle: u32, peer_id: [u8]) -> i32 = "tele_iroh_connect_peer"
+    fn disconnect_peer(handle: u32, peer_id: [u8]) -> i32 = "tele_iroh_disconnect_peer"
+    fn set_peer_authorized(handle: u32, peer_id: [u8], authorized: u8) -> i32 = "tele_iroh_set_peer_authorized"
+    fn send_datagram(handle: u32, peer_id: [u8], data: [u8], duplicate_on_loss: u8) -> i32 = "tele_iroh_send_datagram"
+    fn send_stream(handle: u32, peer_id: [u8], channel: u32, data: [u8]) -> i32 = "tele_iroh_send_stream"
+    fn poll_event(handle: u32, timeout_ms: u32, mut out_event: TeleIrohEvent, mut out_payload: [u8]) -> i32 = "tele_iroh_poll_event"
+    fn peer_stats(handle: u32, peer_id: [u8], mut out_stats: TeleIrohPeerStats) -> i32 = "tele_iroh_peer_stats"
+    fn ble_status(handle: u32) -> i32 = "tele_iroh_ble_status"
+    fn last_error(handle: u32, mut out_buf: [u8]) -> i32 = "tele_iroh_last_error"
+}

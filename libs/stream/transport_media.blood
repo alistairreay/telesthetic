@@ -1,0 +1,309 @@
+namespace tele_stream
+
+pub const SLICE_HEADER_BYTES: u64 = 28
+pub const MAX_SLICE_PAYLOAD: u64 = 1092
+pub const FLAG_KEYFRAME: u8 = 1
+pub const FLAG_RTX: u8 = 2
+pub const FLAG_END_OF_FRAME: u8 = 4
+priv const MAX_RECOVERY: u64 = 32
+priv const MAX_SLICES: u64 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum MediaError { Size, Header, Sequence, Stream, Conflict }
+
+@derive(Copy, Eq, Show)
+pub struct SliceHeader {
+    flags: u8, codec_id: CodecId, stream_id: u32, frame_id: u32,
+    slice_seq: u32, slice_index: u16, slice_count: u16, capture_ts_us: u64
+}
+
+pub struct MediaSlice { header: SliceHeader, payload: Vec<u8> }
+
+priv fn valid_slice(h: SliceHeader) -> bool {
+    let idx = h.slice_index.to_u64()
+    let count = h.slice_count.to_u64()
+    let seq = h.slice_seq.to_u64()
+    h.flags <= 7 && idx < count && count <= MAX_SLICES && seq >= idx &&
+        seq - idx + count <= 4294967296 &&
+        ((h.flags & FLAG_END_OF_FRAME) != 0) == (idx + 1 == count)
+}
+
+pub fn encode_slice(h: SliceHeader, payload: [u8]) -> Result<Vec<u8>, MediaError> {
+    if !valid_slice(h) { return .Err(.Header) }
+    if payload.len() == 0 || payload.len() > MAX_SLICE_PAYLOAD { return .Err(.Size) }
+    let b = std.bytes.Bytes.with_capacity(28 + payload.len())
+    b.push_u16_be(0x5453)
+    b.push_byte(h.flags)
+    b.push_byte(h.codec_id.to_byte())
+    b.push_u32_be(h.stream_id)
+    b.push_u32_be(h.frame_id)
+    b.push_u32_be(h.slice_seq)
+    b.push_u16_be(h.slice_index)
+    b.push_u16_be(h.slice_count)
+    b.push_u64_be(h.capture_ts_us)
+    b.push_bytes(payload)
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn decode_slice(b: [u8]) -> Result<MediaSlice, MediaError> {
+    if b.len() <= 28 || b.len() > MAX_DATAGRAM_BYTES { return .Err(.Size) }
+    if read16(b, 0) != 0x5453 { return .Err(.Header) }
+    let .Some(codec_id) = CodecId.from_byte(b[3]) else { return .Err(.Header) }
+    let header = SliceHeader { flags: b[2], codec_id, stream_id: read32(b, 4),
+        frame_id: read32(b, 8), slice_seq: read32(b, 12), slice_index: read16(b, 16),
+        slice_count: read16(b, 18), capture_ts_us: read64(b, 20) }
+    if !valid_slice(header) { return .Err(.Header) }
+    .Ok(MediaSlice { header, payload: b[28..b.len()].to_vec() })
+}
+
+// TN, PLI bit, sequence count, stream id, sequence numbers.
+pub struct NackRequest { stream_id: u32, missing: Vec<u32>, urgent_pli: bool }
+pub struct NackResponse { datagrams: Vec<Vec<u8>>, trigger_idr: bool }
+
+pub fn encode_nack(n: NackRequest) -> Result<Vec<u8>, MediaError> {
+    if n.missing.len() > MAX_RECOVERY { return .Err(.Size) }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0x544e)
+    b.push_byte(if n.urgent_pli { 1 } else { 0 })
+    b.push_byte(n.missing.len().to_u8())
+    b.push_u32_be(n.stream_id)
+    let seen = Set.new<u32>()
+    for seq in n.missing {
+        if !seen.insert(seq) { return .Err(.Sequence) }
+        b.push_u32_be(seq)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn decode_nack(b: [u8]) -> Result<NackRequest, MediaError> {
+    if b.len() < 8 || read16(b, 0) != 0x544e || b[2] > 1 { return .Err(.Header) }
+    let n = b[3].to_u64()
+    if n > MAX_RECOVERY || b.len() != 8 + 4 * n { return .Err(.Size) }
+    let missing = Vec.new<u32>()
+    for i in 0..n {
+        let seq = read32(b, 8 + i * 4)
+        if missing.contains(seq) { return .Err(.Sequence) }
+        missing.push(seq)
+    }
+    .Ok(NackRequest { stream_id: read32(b, 4), missing, urgent_pli: b[2] == 1 })
+}
+
+priv struct Sent { seq: u32, bytes: Vec<u8>, retries: u8 = 0, last_us: u64 = 0 }
+
+pub struct MediaSender {
+    priv stream_id: u32, priv capacity: u64, priv ring: Vec<Sent>, priv next_seq: u64 = 0
+}
+
+pub fn MediaSender.new(stream_id: u32, capacity: u64) -> MediaSender {
+    MediaSender { stream_id, capacity: std.num.clamp(capacity, 1, 32768), ring: [] }
+}
+
+// Frame ids increase within a stream. Start a new stream before sequence exhaustion.
+pub fn MediaSender.packetize(mut s: MediaSender, frame_id: u32, codec_id: CodecId,
+    capture_ts_us: u64, key: bool, data: [u8]) -> Result<Vec<Vec<u8>>, MediaError> {
+    if data.len() == 0 || data.len() > MAX_SLICES * MAX_SLICE_PAYLOAD { return .Err(.Size) }
+    let n = (data.len() + 1091) / MAX_SLICE_PAYLOAD
+    if s.next_seq + n > 4294967296 { return .Err(.Sequence) }
+    let packets = Vec.new<Vec<u8>>()
+    for i in 0..n {
+        let at = i * MAX_SLICE_PAYLOAD
+        let end = std.num.min(data.len(), at + MAX_SLICE_PAYLOAD)
+        let flags: u8 = if key { FLAG_KEYFRAME } else { 0 }
+        if end == data.len() { flags += FLAG_END_OF_FRAME }
+        let seq = s.next_seq.to_u32()
+        let h = SliceHeader { stream_id: s.stream_id, frame_id, codec_id, capture_ts_us,
+            flags, slice_seq: seq, slice_index: i.to_u16(), slice_count: n.to_u16() }
+        let packet = encode_slice(h, data[at..end])?
+        let slot = s.next_seq % s.capacity
+        let sent = Sent { seq, bytes: packet.clone() }
+        if slot == s.ring.len() { s.ring.push(move sent) } else { s.ring[slot] = sent }
+        packets.push(move packet)
+        s.next_seq += 1
+    }
+    .Ok(packets)
+}
+
+pub fn MediaSender.handle_nack(mut s: MediaSender, n: NackRequest, now: u64) -> NackResponse {
+    let out = NackResponse { datagrams: [], trigger_idr: false }
+    if n.stream_id != s.stream_id { return out }
+    if n.urgent_pli || n.missing.len() > MAX_RECOVERY {
+        out.trigger_idr = true
+        return out
+    }
+    for seq in n.missing {
+        let i = seq.to_u64() % s.capacity
+        if i >= s.ring.len() || s.ring[i].seq != seq || s.ring[i].retries >= 3 {
+            out.trigger_idr = true
+            continue
+        }
+        if s.ring[i].retries > 0 && elapsed(now, s.ring[i].last_us) < 2000 { continue }
+        s.ring[i].last_us = now
+        s.ring[i].retries += 1
+        let packet = s.ring[i].bytes.clone()
+        packet[2] = packet[2] | FLAG_RTX
+        out.datagrams.push(move packet)
+    }
+    out
+}
+
+pub struct PlayoutFrame {
+    frame_id: u32, codec_id: CodecId, capture_ts_us: u64, is_keyframe: bool, bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct JitterStats {
+    duplicates: u64 = 0, late: u64 = 0, dropped: u64 = 0, played: u64 = 0,
+    delay_us: u64 = 0
+}
+
+priv struct Pending {
+    h: SliceHeader, base: u64, parts: Map<u32, Vec<u8>>, ready_us: u64 = 0, first_us: u64
+}
+
+priv fn Pending.complete(p: Pending) -> bool { p.parts.len() == p.h.slice_count.to_u64() }
+priv fn Pending.key(p: Pending) -> bool { (p.h.flags & FLAG_KEYFRAME) != 0 }
+
+pub struct JitterBuffer {
+    priv stream_id: u32, priv frames: Vec<Pending>, priv floor_id: u64 = 0,
+    priv expected: u64 = 0, priv high: u64 = 0, priv pli: bool = false,
+    priv last_capture: u64 = 0, priv last_arrival: u64 = 0, priv sampled: bool = false,
+    priv metrics: JitterStats
+}
+
+pub fn JitterBuffer.new(stream_id: u32) -> JitterBuffer {
+    JitterBuffer { stream_id, frames: [], metrics: JitterStats {} }
+}
+
+pub fn JitterBuffer.stats(j: JitterBuffer) -> JitterStats { j.metrics }
+
+priv fn JitterBuffer.observe(mut j: JitterBuffer, ts: u64, now: u64) {
+    if j.sampled {
+        if ts <= j.last_capture || now < j.last_arrival { return }
+        let a = now - j.last_arrival
+        let b = ts - j.last_capture
+        let variation = std.num.min(40000, elapsed(a, b) + elapsed(b, a))
+        let old = j.metrics.delay_us
+        j.metrics.delay_us = if variation > old { variation } else { (old * 7 + variation) / 8 }
+    }
+    j.sampled = true
+    j.last_capture = ts
+    j.last_arrival = now
+}
+
+priv fn JitterBuffer.discard_before(mut j: JitterBuffer, floor_id: u64, played: bool) {
+    j.floor_id = floor_id
+    let i: u64 = 0
+    for _ in 0..j.frames.len() {
+        if j.frames[i].h.frame_id.to_u64() < floor_id {
+            let last = j.frames.pop() catch { NotFound { .. } => return }
+            if i < j.frames.len() { j.frames[i] = last }
+            if !played { j.metrics.dropped += 1 }
+        } else { i += 1 }
+    }
+}
+
+priv fn JitterBuffer.oldest(j: JitterBuffer) -> u64 {
+    let idx: u64 = 0
+    for i in 0..j.frames.len() {
+        if j.frames[i].h.frame_id < j.frames[idx].h.frame_id { idx = i }
+    }
+    idx
+}
+
+pub fn JitterBuffer.push(mut j: JitterBuffer, wire: [u8], now: u64) -> Result<(), MediaError> {
+    let packet = decode_slice(wire)?
+    let h = packet.header
+    if h.stream_id != j.stream_id { return .Err(.Stream) }
+    let id = h.frame_id.to_u64()
+    let seq = h.slice_seq.to_u64()
+    let base = seq - h.slice_index.to_u64()
+    if id < j.floor_id || base < j.expected {
+        j.metrics.late += 1
+        return .Ok(())
+    }
+    let i = j.frames.len()
+    for k in 0..j.frames.len() {
+        let other = j.frames[k].h
+        if other.frame_id == h.frame_id {
+            if other.codec_id != h.codec_id || other.capture_ts_us != h.capture_ts_us ||
+               other.slice_count != h.slice_count || j.frames[k].base != base ||
+               (other.flags & 1) != (h.flags & 1) { return .Err(.Conflict) }
+            i = k
+        } else if (other.frame_id < h.frame_id && j.frames[k].base + other.slice_count.to_u64() > base) ||
+                  (other.frame_id > h.frame_id && base + h.slice_count.to_u64() > j.frames[k].base) {
+            return .Err(.Conflict)
+        }
+    }
+    if i == j.frames.len() {
+        if i == 6 {
+            let oldest = j.frames[j.oldest()].h.frame_id.to_u64()
+            if id < oldest {
+                j.metrics.late += 1
+                return .Ok(())
+            }
+            j.discard_before(oldest + 1, false)
+            j.pli = true
+            i = j.frames.len()
+        }
+        if (h.flags & FLAG_RTX) == 0 { j.observe(h.capture_ts_us, now) }
+        j.frames.push(Pending { h, base, first_us: now, parts: Map.new<u32, Vec<u8>>() })
+    }
+    if j.frames[i].parts.contains(h.slice_seq) {
+        j.metrics.duplicates += 1
+        return .Ok(())
+    }
+    j.frames[i].parts.insert(h.slice_seq, move packet.payload)
+    j.high = std.num.max(j.high, seq + 1)
+    if j.frames[i].complete() {
+        j.frames[i].ready_us = now
+        if j.frames[i].key() {
+            j.expected = base
+            j.pli = false
+            j.discard_before(id, false)
+        }
+    }
+    .Ok(())
+}
+
+// Poll immediately on a gap. Include a missing tail after a short reorder grace.
+pub fn JitterBuffer.feedback(j: JitterBuffer, now: u64) -> NackRequest {
+    let high = j.high
+    for p in j.frames {
+        if !p.complete() && elapsed(now, p.first_us) >= 2000 {
+            high = std.num.max(high, p.base + p.h.slice_count.to_u64())
+        }
+    }
+    let req = NackRequest { stream_id: j.stream_id, missing: [], urgent_pli: j.pli }
+    for seq in j.expected..high {
+        let found = for p in j.frames {
+            if p.parts.contains(seq.to_u32()) { break true }
+        } else { false }
+        if !found {
+            if req.missing.len() == MAX_RECOVERY {
+                req.urgent_pli = true
+                break
+            }
+            req.missing.push(seq.to_u32())
+        }
+    }
+    req
+}
+
+pub fn JitterBuffer.play(mut j: JitterBuffer, now: u64) -> Option<PlayoutFrame> {
+    if j.frames.is_empty() { return .None }
+    let i = j.oldest()
+    if !j.frames[i].complete() || j.frames[i].base != j.expected ||
+       elapsed(now, j.frames[i].ready_us) < j.metrics.delay_us { return .None }
+    let h = j.frames[i].h
+    let is_keyframe = j.frames[i].key()
+    let out = std.bytes.Bytes.new()
+    for k in 0..h.slice_count.to_u64() {
+        let .Some(part) = j.frames[i].parts.remove((j.expected + k).to_u32()) else { return .None }
+        out.push_bytes(part)
+    }
+    j.expected += h.slice_count.to_u64()
+    j.discard_before(h.frame_id.to_u64() + 1, true)
+    j.metrics.played += 1
+    .Some(PlayoutFrame { frame_id: h.frame_id, codec_id: h.codec_id,
+        capture_ts_us: h.capture_ts_us, is_keyframe, bytes: std.bytes.Bytes.into_vec(move out) })
+}

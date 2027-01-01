@@ -1,0 +1,224 @@
+namespace tele_core
+
+priv fn share_id(id: tele_proto.PeerId) -> tele_share.PeerId { tele_share.PeerId.from_bytes(id.bytes) }
+
+priv fn Coordinator.publish(mut c: Coordinator, id: tele_proto.PeerId, u: tele_share.ClipboardUpdate) {
+    let format: u8 = match u.format { .Text => 0, .Html => 1, .Png => 2, .Rtf => 3 }
+    c.net_ops.push(.Control { id, channel: .Clipboard, msg: .ClipboardEnvelope {
+        lamport: u.version.lamport, seq: u.version.lamport, format, sha256: u.version.digest, payload: u.payload.clone() } })
+}
+
+pub fn Coordinator.on_clipboard_snapshot(mut c: Coordinator, s: tele_host.ClipboardSnapshot) {
+    if !c.config.clipboard_enabled { return }
+    let types = Vec.new<str>()
+    if s.meta.is_private != 0 { types.push("org.nspasteboard.ConcealedType") }
+    let sample = tele_share.LocalClipboardSample { types, remote_marker: .None, is_file_only: s.meta.is_files != 0,
+        format: tele_share.ClipboardFormat.from_tag((s.meta.format & 255).to_u8()), payload: s.data.clone() }
+    if c.clipboard.on_local_change(sample) is .Publish(update) {
+        for p in c.trust.peers_view() {
+            if p.allow_clipboard { c.publish(p.peer_id, update) }
+        }
+    }
+}
+
+pub fn Coordinator.catch_up(mut c: Coordinator, id: tele_proto.PeerId) {
+    let .Some(p) = c.trust.lookup(id) else { return }
+    if !p.allow_clipboard || !c.config.clipboard_enabled { return }
+    if c.clipboard.on_cursor_enter_peer(share_id(id)) is .Some(u) { c.publish(id, u) }
+}
+
+priv fn Coordinator.clip_ack(mut c: Coordinator, id: tele_proto.PeerId, seq: u64, applied: bool) {
+    c.net_ops.push(.Control { id, channel: .Clipboard, msg: .ClipboardAck { seq, applied } })
+}
+
+pub fn Coordinator.clip_control(mut c: Coordinator, id: tele_proto.PeerId, msg: tele_proto.ControlMsg) {
+    if msg is .ClipboardAck { seq, applied } {
+        if c.clipboard.committed_version() is .Some(v) {
+            if applied && v.lamport == seq { c.clipboard.on_peer_ack(share_id(id), v) }
+        }
+    }
+    if msg is .ClipboardEnvelope { lamport, seq, format, sha256, payload } {
+        let fmt: tele_share.ClipboardFormat = match format {
+            0 => .Text, 1 => .Html, 2 => .Png, 3 => .Rtf, _ => return,
+        }
+        let update = tele_share.ClipboardUpdate { version: tele_share.ClipboardVersion { lamport, digest: sha256 },
+            format: fmt, payload: payload.clone() }
+        let outcome = c.clipboard.on_remote_update(share_id(id), update)
+        if outcome is .ApplyLocalOs(write) {
+            c.host_ops.push(.WriteClipboard { id, seq, write: write.clone() })
+        } else {
+            c.clip_ack(id, seq, outcome is .IgnoredDuplicate)
+        }
+    }
+}
+
+pub fn Coordinator.clip_result(mut c: Coordinator, id: tele_proto.PeerId, seq: u64, gen: u64, ok: bool) {
+    let applied = if ok { c.clipboard.confirm_os_write(gen) } else {
+        let _ = c.clipboard.fail_os_write(gen)
+        false
+    }
+    c.clip_ack(id, seq, applied)
+}
+
+priv struct Outgoing {
+    id: tele_proto.PeerId, tid: u64, transfer: tele_share.OutboundTransfer, contents: Vec<Vec<u8>>
+}
+
+priv fn Coordinator.file_message(mut c: Coordinator, id: tele_proto.PeerId, move msg: tele_proto.ControlMsg) {
+    c.net_ops.push(.Control { id, channel: .Files, msg })
+}
+
+pub fn Coordinator.offer_files(mut c: Coordinator, id: tele_proto.PeerId, tid: u64, names: Vec<str>,
+    move contents: Vec<Vec<u8>>) -> bool {
+    let .Some(p) = c.trust.lookup(id) else { return false }
+    if !p.allow_files || !c.config.file_dnd_enabled || names.len() != contents.len() || names.len() == 0 { return false }
+    let entries = Vec.new<tele_proto.FileEntryMeta>()
+    let sizes = Vec.new<u64>()
+    for i in 0..names.len() {
+        let .Ok(rel_path) = try tele_share.sanitize_rel_path(names[i]) else { return false }
+        sizes.push(contents[i].len())
+        entries.push(tele_proto.FileEntryMeta { rel_path, size: contents[i].len(), mode: 384,
+            is_dir: false, sha256: std.crypto.sha256(contents[i]) })
+    }
+    let .Ok(transfer) = try tele_share.OutboundTransfer.new(tid, sizes, 65536) else { return false }
+    c.outgoing.push(Outgoing { id, tid, transfer, contents })
+    c.file_message(id, .FileDragOffer { transfer_id: tid, entries })
+    true
+}
+
+pub fn Coordinator.pump_files(mut c: Coordinator, now: u64) {
+    for t in mut c.outgoing {
+        let decision = t.transfer.next_chunk(mut c.pacer, now / 1000)
+        if decision is .Send { transfer_id, file_index, offset, len } {
+            let data = t.contents[file_index.to_u64()].slice(offset, offset + len)
+            c.net_ops.push(.Control { id: t.id, channel: .Files, msg: .FileDragChunk {
+                transfer_id, file_idx: file_index, offset, data } })
+        }
+    }
+}
+
+priv fn Coordinator.queue_actions(mut c: Coordinator, id: tele_proto.PeerId, actions: Vec<tele_share.TransferAction>) {
+    for action in actions { c.fs_ops.push(.Transfer { id, action: action.clone() }) }
+}
+
+pub fn Coordinator.file_result(mut c: Coordinator, id: tele_proto.PeerId, tid: u64, ok: bool) {
+    let _ = c.incoming.remove(tid)
+    c.file_message(id, .FileDragComplete { transfer_id: tid, ok })
+}
+
+pub fn Coordinator.file_control(mut c: Coordinator, id: tele_proto.PeerId, msg: tele_proto.ControlMsg) {
+    match msg {
+        .FileDragOffer { transfer_id, entries } => {
+            if c.incoming.contains(transfer_id) { return }
+            let rows = Vec.new<tele_share.FileEntry>()
+            let total: u64 = 0
+            for e in entries {
+                total = total.saturating_add(e.size)
+                rows.push(tele_share.FileEntry { rel_path: e.rel_path.clone(), size_bytes: e.size,
+                    mode: 384, is_dir: e.is_dir, expected_sha256: e.sha256 })
+            }
+            let offer = tele_share.DragOffer { transfer_id, peer_id: share_id(id), entries: rows,
+                total_bytes: total, chunk_size: 65536 }
+            let root = "${c.config.home_dir}/Received/${id.to_hex()}/$transfer_id"
+            let .Ok(actions) = try c.files.accept_offer(offer, "${c.config.home_dir}/stage", root) else {
+                c.file_result(id, transfer_id, false)
+                return
+            }
+            c.incoming.insert(transfer_id, id)
+            c.queue_actions(id, actions)
+        },
+        .FileDragChunk { transfer_id, file_idx, offset, data } => {
+            if c.incoming.lookup(transfer_id) != .Some(id) { return }
+            let .Ok(actions) = try c.files.receive_chunk(transfer_id, file_idx, offset, data) else {
+                if c.files.cancel_transfer(transfer_id, .ProtocolError) is .Some(action) {
+                    c.fs_ops.push(.Transfer { id, action: action.clone() })
+                }
+                return
+            }
+            c.queue_actions(id, actions)
+        },
+        .FileDragComplete { transfer_id, .. } => c.outgoing.retain(|t| t.id != id || t.tid != transfer_id),
+        _ => {},
+    }
+}
+
+pub fn Coordinator.drop_sharing(mut c: Coordinator, id: tele_proto.PeerId) {
+    c.clipboard.on_peer_disconnect(share_id(id))
+    c.outgoing.retain(|t| t.id != id)
+    let actions = c.files.on_peer_disconnect(share_id(id))
+    c.queue_actions(id, actions)
+}
+
+// FileTransferManager reserves the full size against its byte budget.
+// Keep partial data off disk and publish each verified file atomically.
+pub struct FileSink {
+    priv staged: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    priv completed: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>()
+}
+
+pub fn FileSink.apply(mut sink: FileSink, mut c: Coordinator, id: tele_proto.PeerId,
+    action: tele_share.TransferAction) needs { std.sys.Fs } {
+    let tid = action_id(action)
+    if c.incoming.lookup(tid) != .Some(id) { return }
+    if (try sink.stage(mut c, id, action)).is_err() {
+        let _ = c.files.cancel_transfer(tid, .ProtocolError)
+        let prefix = "${c.config.home_dir}/stage/transfer-$tid/"
+        let keys = sink.staged.keys_view().to_vec()
+        for key in keys { if key.starts_with(prefix) { let _ = sink.staged.remove(key) } }
+        let _ = sink.completed.remove(tid)
+        c.file_result(id, tid, false)
+    }
+}
+
+priv fn FileSink.stage(mut d: FileSink, mut c: Coordinator, id: tele_proto.PeerId, action: tele_share.TransferAction)
+    needs { std.sys.Fs } fails { CoreError } {
+    match action {
+        .CreateStagingDir { transfer_id, .. } => {
+            if !d.completed.contains(transfer_id) { d.completed.insert(transfer_id, []) }
+        },
+        .WriteChunk { stage_path, offset, data, .. } => {
+            let bytes = d.staged.remove(stage_path) ?? Vec.new<u8>()
+            if bytes.len() != offset { fail CoreError.Storage }
+            bytes.append_copy(data)
+            d.staged.insert(stage_path.clone(), move bytes)
+        },
+        .VerifyAndCommit { transfer_id, stage_path, target_path, expected_sha256, actual_sha256, is_dir, .. } => {
+            let bytes = d.staged.remove(stage_path) ?? Vec.new<u8>()
+            if !is_dir && (!tele_share.digest_eq(expected_sha256, actual_sha256) ||
+                !tele_share.digest_eq(expected_sha256, std.crypto.sha256(bytes))) { fail CoreError.Storage }
+            try {
+                if is_dir {
+                    std.sys.Fs.make_dir_all(target_path)?
+                } else {
+                    std.sys.Fs.make_dir_all(std.path.parent(target_path)?)?
+                    if std.sys.Fs.exists(target_path)? { fail CoreError.Storage }
+                    atomic_write(target_path, bytes)?
+                }
+            } catch { _ => fail CoreError.Storage }
+            let paths = d.completed.remove(transfer_id) ?? Vec.new<str>()
+            paths.push(target_path.clone())
+            d.completed.insert(transfer_id, move paths)
+        },
+        .TransferComplete { transfer_id, .. } => {
+            let paths = d.completed.remove(transfer_id) ?? Vec.new<str>()
+            c.host_ops.push(.BeginNativeFileDrag(move paths))
+            c.file_result(id, transfer_id, true)
+        },
+        .AbortCleanup { transfer_id, staging_dir, .. } => {
+            let keys = d.staged.keys_view().to_vec()
+            for key in keys { if key.starts_with("$staging_dir/") { let _ = d.staged.remove(key) } }
+            let _ = d.completed.remove(transfer_id)
+            c.file_result(id, transfer_id, false)
+        },
+    }
+}
+
+priv fn action_id(a: tele_share.TransferAction) -> u64 {
+    match a {
+        .CreateStagingDir { transfer_id, .. } => transfer_id,
+        .WriteChunk { transfer_id, .. } => transfer_id,
+        .VerifyAndCommit { transfer_id, .. } => transfer_id,
+        .TransferComplete { transfer_id, .. } => transfer_id,
+        .AbortCleanup { transfer_id, .. } => transfer_id,
+    }
+}

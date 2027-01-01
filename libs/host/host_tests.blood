@@ -1,0 +1,559 @@
+namespace tele_host
+
+priv fn key_meta(codec: u32, data: [u8]) -> TeleHostFrameMeta {
+    TeleHostFrameMeta { width: 16, height: 16, codec, data_len: data.len().to_u32(), is_keyframe: 1 }
+}
+
+priv fn h264() -> Vec<u8> {
+    [0,0,0,1,103,66,0,30,248,0,0,1,104,206,60,128,0,0,1,101,136,128]
+}
+
+priv fn hevc() -> Vec<u8> {
+    [0,0,1,64,1,128,0,0,1,66,1,128,0,0,1,68,1,128,0,0,1,38,1,128]
+}
+
+test "host C ABI struct sizes" {
+    assert std.mem.size_of<TeleHostClock>() == 16
+    assert std.mem.size_of<TeleHostDisplayInfo>() == 32
+    assert std.mem.size_of<TeleHostWindowInfo>() == 32
+    assert std.mem.size_of<TeleHostInputEvent>() == 40
+    assert std.mem.size_of<TeleHostSensorSample>() == 40
+    assert std.mem.size_of<TeleHostFrameMeta>() == 32
+    assert std.mem.size_of<TeleHostAudioStamp>() == 24
+    assert std.mem.size_of<TeleHostClipMeta>() == 24
+    assert std.mem.size_of<TeleHostUiAction>() == 32
+}
+
+@target(os: "macos")
+test "headless macOS host" {
+    provide { HostFfi } {
+        let h = LiveHost.init(true)?
+        let res = try { check_native(h)? }
+        LiveHost.close(move h)?
+        res?
+    }
+}
+
+priv fn check_native(h: LiveHost) needs { HostFfi } fails { HostError } {
+    assert h.handle() != 0
+    assert (h.capabilities() & TELE_CAP_VIRTUAL_DISPLAY) != 0
+    assert h.has_capability(TELE_CAP_VIRTUAL_DISPLAY)
+    let clock = h.read_clock()?
+    assert clock.monotonic_us > 0
+    let initial = h.list_displays()?.len()
+    let id = h.create_virtual_display(800, 600, 1000, 60000)?
+    let displays = h.list_displays()?
+    assert displays.len() == initial + 1
+    let found = false
+    for d in displays {
+        if d.display_id == id { found = d.is_virtual == 1 && d.width == 800 }
+    }
+    assert found
+    h.destroy_virtual_display(id)?
+    assert try {
+        let _ = h.destroy_virtual_display(id)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.active_drag_window()? is .None
+    h.park_window(12, true, 0, 0)?
+    h.park_window(12, false, 100, 100)?
+    h.input_set_capture(true, 1)?
+    let events = [TeleHostInputEvent {}; 2]
+    assert h.input_poll(mut events)? == 0
+    for kind in [TELE_IN_POINTER_MOTION, TELE_IN_POINTER_ABS, TELE_IN_BUTTON, TELE_IN_SCROLL, TELE_IN_KEY] {
+        h.input_inject(TeleHostInputEvent { kind, code: 1, value: 1, x: 512, y: 256, dx: 2, dy: -2 })?
+    }
+    assert try {
+        let _ = h.input_inject(TeleHostInputEvent { kind: TELE_IN_BUTTON, code: 8 })?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.input_inject(TeleHostInputEvent { kind: TELE_IN_KEY, code: 256 })?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    h.input_release_all()?
+    h.cursor_warp(20, 30, true)?
+    h.input_set_capture(false, 0)?
+    assert try {
+        let _ = h.stream_start_capture(1, false, 30, 500, TELE_CODEC_H264)?
+        false
+    } catch {
+        HostError.InitFailed => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.stream_reconfigure(0, 30, 500, true)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let buf: [u8; 64] = [0; 64]
+    assert try {
+        let _ = h.stream_poll_encoded(0, mut buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.stream_stop_capture(0)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let window = h.viewer_open(.Windowed, 0, 0, 16, 16, "Window")?
+    h.viewer_close(window)?
+    let space = h.viewer_open(.FullscreenSpace, 0, 0, 16, 16, "Space")?
+    h.viewer_close(space)?
+    let v = h.viewer_open(.Borderless, 0, 0, 16, 16, "Proxy")?
+    h.viewer_present_rgba(v, 4, 4, buf)?
+    assert try {
+        let _ = h.viewer_present_rgba(v, 5, 4, buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let a = h264()
+    let b = hevc()
+    h.viewer_present_encoded(v, key_meta(TELE_CODEC_H264, a), a)?
+    h.viewer_present_encoded(v, key_meta(TELE_CODEC_HEVC, b), b)?
+    assert try {
+        let _ = h.viewer_present_encoded(v, key_meta(TELE_CODEC_HEVC, buf), buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.viewer_present_encoded(v, key_meta(TELE_CODEC_H264, a), b)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    h.viewer_set_bounds(v, 12, 13, 64, 64)?
+    h.viewer_close(v)?
+    assert try {
+        let _ = h.viewer_close(v)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.sensor_read()?.valid_mask == 0
+    let audio: [f32; 5] = [0.0; 5]
+    assert h.audio_ultrasonic_tx(audio)?.frames == 5
+    let stereo: [f32; 8] = [0.0; 8]
+    let even = h.audio_ultrasonic_rx(mut stereo)?
+    assert even.frames == 0 && even.stamp.channels == 2
+    let rx = h.audio_ultrasonic_rx(mut audio)?
+    assert rx.frames == 0 && rx.stamp.channels == 2
+    for format in [TELE_CLIP_TEXT, TELE_CLIP_HTML, TELE_CLIP_RTF, TELE_CLIP_PNG] {
+        h.clipboard_write(format, b"marker", b"abc")?
+        let snap = h.clipboard_read()?
+        assert snap.meta.format == format && snap.data.len() == 3
+        assert h.clipboard_read_into(mut buf)?.bytes_written == 3
+        assert buf[0] == 97 && buf[2] == 99
+    }
+    assert h.read_clock()?.clipboard_gen > clock.clipboard_gen
+    let big = Vec.filled<u8>(8193, 42)
+    h.clipboard_write(TELE_CLIP_PNG, b"", big)?
+    assert try {
+        let _ = h.clipboard_read_into(mut buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.clipboard_read()?.data[8192] == 42
+    assert h.dnd_active_files()?.len() == 0
+    h.dnd_begin_native_drag(0, 0, ["/tmp/example"])?
+    h.ui_update_state_json("{}")?
+    assert try {
+        let _ = h.ui_update_state_json("{bad")?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.ui_update_state_json("{\"ok\":true,}")?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    h.ui_show_edge_glow(1, 0.5)?
+    assert try {
+        let _ = h.ui_show_edge_glow(1, std.f32.from_bits(2143289344))?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.ui_poll_action()? is .None
+    assert h.ui_poll_text()? is .None
+    h.ui_pump(0)?
+}
+
+test "path and title codecs" {
+    let raw = encode_nul_paths(["/a", "/b"])?
+    assert raw.len() == 6 && raw[2] == 0 && raw[5] == 0
+    let paths = decode_nul_paths(raw)
+    assert paths.len() == 2 && paths[0] == "/a" && paths[1] == "/b"
+    assert decode_nul_paths(raw[..5])[1] == "/b"
+    assert decode_nul_paths(b"").len() == 0
+    assert decode_c_title(b"Desk\0hidden") == "Desk"
+    assert decode_c_title(b"Desk") == "Desk"
+    assert decode_c_title([255]) == ""
+    assert try {
+        let _ = encode_nul_paths([])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = encode_nul_paths(["/a", ""])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = encode_nul_paths(["/a\0/b"])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+}
+
+test "SimHost lifecycle, clock, displays, and windows" {
+    let h = SimHost.init(true)
+    h.caps = TELE_CAP_VIRTUAL_DISPLAY | TELE_CAP_CLIPBOARD
+    assert h.capabilities()? == h.caps
+    assert h.has_capability(TELE_CAP_VIRTUAL_DISPLAY)?
+    assert !h.has_capability(TELE_CAP_SCREEN_CAPTURE)?
+    h.advance_clock_us(123)
+    h.advance_clock_us(7)
+    assert h.read_clock()?.monotonic_us == 130
+
+    h.displays.push(TeleHostDisplayInfo { display_id: 1, is_primary: 1 })
+    let id = h.create_virtual_display(800, 600, 1000, 60000)?
+    assert id != 1
+    let displays = h.list_displays()?
+    assert displays.len() == 2 && displays[1].display_id == id
+    assert displays[1].is_virtual == 1 && displays[1].width == 800
+    let first = [TeleHostDisplayInfo {}; 1]
+    assert h.list_displays_into(mut first)? == 1 && first[0].display_id == 1
+    assert try {
+        let _ = h.destroy_virtual_display(1)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    h.destroy_virtual_display(id)?
+    assert h.list_displays()?.len() == 1
+
+    assert h.active_drag_window()? is .None
+    h.drag_window = .Some(ActiveDragWindow { window: TeleHostWindowInfo { window_id: 12 }, title: "Desk" })
+    let drag = h.active_drag_window()? ?? fail HostError.InvalidArg
+    assert drag.window.window_id == 12 && drag.title == "Desk"
+    h.park_window(12, true, -4, 5)?
+    assert h.parked.get(12)? == SimPoint { x: -4, y: 5 }
+    h.park_window(12, false, 0, 0)?
+    assert !h.parked.contains(12)
+    h.close()?
+    assert h.closed
+    assert try {
+        let _ = h.has_capability(TELE_CAP_CLIPBOARD)?
+        false
+    } catch {
+        HostError.Closed => true,
+        e => fail e,
+    }
+}
+
+test "SimHost input, streams, and viewers" {
+    let h = SimHost.new()
+    h.input_set_capture(true, 5)?
+    assert h.capturing && h.barrier_mask == 5
+    let key = TeleHostInputEvent { kind: TELE_IN_KEY, code: 42, value: 1 }
+    h.input_queue.push(key)
+    h.input_queue.push(TeleHostInputEvent { kind: TELE_IN_SCROLL, dy: -2 })
+    let events = [TeleHostInputEvent {}; 1]
+    assert h.input_poll(mut events)? == 1 && events[0] == key
+    assert h.input_poll(mut events)? == 1 && events[0].dy == -2
+    assert h.input_poll(mut events)? == 0
+    h.input_inject(key)?
+    assert h.injected[0] == key
+    h.input_release_all()?
+    assert h.release_count == 1
+    h.cursor_warp(-3, 7, false)?
+    assert h.cursor.x == -3 && h.cursor.y == 7 && !h.cursor_visible
+    h.input_set_capture(false, 0)?
+    assert !h.capturing && h.barrier_mask == 0
+
+    let stream = h.stream_start_capture(12, true, 30, 500, TELE_CODEC_TILE_NEON)?
+    assert h.streams[0].is_window && h.streams[0].target_id == 12
+    h.stream_reconfigure(stream, 60, 900, true)?
+    assert h.streams[0].fps == 60 && h.streams[0].bitrate_kbps == 900 && h.streams[0].request_idr
+    let meta = key_meta(TELE_CODEC_TILE_NEON, b"tile")
+    h.queue_frame(stream, meta, b"tile")?
+    let small: [u8; 3] = [0; 3]
+    assert try {
+        let _ = h.stream_poll_encoded(stream, mut small)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let buf: [u8; 4] = [0; 4]
+    let frame = h.stream_poll_encoded(stream, mut buf)? ?? fail HostError.InvalidArg
+    assert frame.meta == meta && frame.bytes_written == 4
+    assert buf[0] == 116 && buf[3] == 101
+    assert h.stream_poll_encoded(stream, mut buf)? is .None
+    h.stream_stop_capture(stream)?
+    assert h.streams.len() == 0
+
+    let v = h.viewer_open(.Borderless, 0, 0, 16, 16, "Proxy")?
+    let space = h.viewer_open(.FullscreenSpace, 0, 0, 16, 16, "Space")?
+    let window = h.viewer_open(.Windowed, 0, 0, 16, 16, "Window")?
+    assert h.viewers[0].borderless && !h.viewers[0].fullscreen
+    assert !h.viewers[1].borderless && h.viewers[1].fullscreen
+    assert !h.viewers[2].borderless && !h.viewers[2].fullscreen
+    h.viewer_close(window)?
+    h.viewer_close(space)?
+    for codec in [TELE_CODEC_TILE_NEON, TELE_CODEC_H264, TELE_CODEC_HEVC] {
+        h.viewer_present_encoded(v, key_meta(codec, buf), buf)?
+    }
+    assert try {
+        let _ = h.viewer_present_encoded(v, key_meta(0, buf), buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.viewer_present_encoded(v, key_meta(TELE_CODEC_HEVC + 1, buf), buf)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.viewers[0].encoded.len() == 3
+    h.viewer_present_rgba(v, 1, 1, buf)?
+    assert h.viewers[0].rgba[0].bytes[0] == 116
+    h.viewer_set_bounds(v, -2, 3, 32, 64)?
+    assert h.viewers[0].origin.x == -2 && h.viewers[0].origin.y == 3
+    assert h.viewers[0].width == 32 && h.viewers[0].height == 64
+    h.viewer_close(v)?
+    assert h.viewers.len() == 0
+    h.close()?
+}
+
+test "SimHost sensors, ultrasonic audio, clipboard, DnD, and UI" {
+    let h = SimHost.init(true)
+    h.advance_clock_us(42)
+    h.sensor = TeleHostSensorSample { valid_mask: 1, timestamp_us: 42 }
+    assert h.sensor_read()?.valid_mask == 1 && h.sensor_read()?.timestamp_us == 42
+    let tx = h.audio_ultrasonic_tx([0.25, 0.5])?
+    assert tx.frames == 2 && tx.channels == 1 && tx.sample_rate == 48000 && tx.timestamp_us == 42
+    assert h.transmissions[0].len() == 2
+    assert try {
+        let _ = h.queue_stereo([0.5])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    h.queue_stereo([0.25, -0.25, 0.5, -0.5, 0.75, -0.75])?
+    let odd: [f32; 5] = [1.0; 5]
+    let rx = h.audio_ultrasonic_rx(mut odd)?
+    assert rx.frames == 2 && rx.stamp.frames == 2 && rx.stamp.channels == 2
+    assert rx.stamp.timestamp_us == 42 && rx.stamp.sample_rate == 48000
+    assert odd[0] == 0.25 && odd[3] == -0.5 && odd[4] == 1.0
+    let even: [f32; 8] = [0.0; 8]
+    assert h.audio_ultrasonic_rx(mut even)?.frames == 1
+    assert even[0] == 0.75 && even[1] == -0.75
+    assert h.audio_ultrasonic_rx(mut even)?.frames == 0
+
+    h.clipboard_write(TELE_CLIP_TEXT, b"id", b"abc")?
+    let snap = h.clipboard_read()?
+    assert snap.meta.format == TELE_CLIP_TEXT && snap.data.len() == 3
+    assert snap.meta.change_count == 1 && h.read_clock()?.clipboard_gen == 1
+    assert h.marker.len() == 2 && h.marker[0] == 105
+    let small: [u8; 2] = [0; 2]
+    assert try {
+        let _ = h.clipboard_read_into(mut small)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let buf: [u8; 6] = [0; 6]
+    assert h.clipboard_read_into(mut buf)?.bytes_written == 3
+    assert buf[0] == 97 && buf[2] == 99
+    h.clipboard.meta.is_private = 1
+    let hidden = h.clipboard_read()?
+    assert hidden.meta.is_private == 1 && hidden.meta.data_len == 0 && hidden.data.len() == 0
+    assert h.clipboard_read_into(mut small)?.bytes_written == 0
+
+    h.active_files = ["/a", "/b"]
+    assert h.dnd_active_files()?.len() == 2
+    assert h.dnd_active_files_into(mut small)? == 0
+    assert h.dnd_active_files_into(mut buf)? == 6
+    assert buf[2] == 0 && buf[5] == 0
+    h.dnd_begin_native_drag_raw(1, 2, buf)?
+    h.dnd_begin_native_drag_raw(3, 4, buf[..5])?
+    h.dnd_begin_native_drag(5, 6, ["/café"])?
+    assert h.drags[0].paths[1] == "/b" && h.drags[1].paths[1] == "/b"
+    assert h.drags[2].origin.x == 5 && h.drags[2].paths[0] == "/café"
+    for invalid in ["", "\0/a", "/a\0\0/b", "/a\0\0"] {
+        assert try {
+            let _ = h.dnd_begin_native_drag_raw(0, 0, std.bytes.of_str(invalid))?
+            false
+        } catch {
+            HostError.InvalidArg => true,
+            e => fail e,
+        }
+    }
+    assert try {
+        let _ = h.dnd_begin_native_drag_raw(0, 0, [255])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.drags.len() == 3
+
+    h.ui_update_state_json("{\"ok\":true}")?
+    assert try {
+        let _ = h.ui_update_state_json("[]")?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.ui_update_state_json("{bad")?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.ui_update_state_json_bytes([255])?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.state_json == "{\"ok\":true}"
+    h.ui_show_edge_glow(31, 2.0)?
+    assert h.glow_mask == 15 && h.glow_intensity == 1.0
+    h.ui_show_edge_glow(18, 0.5)?
+    assert h.glow_mask == 2 && h.glow_intensity == 0.5
+    assert try {
+        let _ = h.ui_show_edge_glow(1, std.f32.from_bits(2143289344))?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert h.glow_mask == 2 && h.glow_intensity == 0.5
+    h.ui_show_edge_glow(15, -1.0)?
+    assert h.glow_mask == 0 && h.glow_intensity == 0.0
+    let first = TeleHostUiAction { kind: TELE_UI_ACT_TOGGLE_AUTO }
+    let second = TeleHostUiAction { kind: TELE_UI_ACT_QUIT }
+    h.actions.push(first)
+    h.actions.push(second)
+    assert h.ui_poll_action()? == .Some(first)
+    assert h.ui_poll_action()? == .Some(second)
+    assert h.ui_poll_action()? is .None
+    h.ui_pump(3)?
+    assert h.pumps == 1 && h.read_clock()?.monotonic_us == 3042
+    h.close()?
+}
+
+test "UI action ABI constants" {
+    assert TELE_UI_ACT_PAIR_CANCEL == 11
+    assert TELE_UI_ACT_OPEN_SETUP == 12
+    assert TELE_UI_ACT_RENAME_DEVICE == 13
+    assert TELE_UI_ACT_PAIR_TICKET == 14
+    assert TELE_UI_ACT_CLOSE_DISPLAY == 15
+    assert TELE_UI_ACT_TOGGLE_MENUBAR == 16
+}
+
+test "SimHost text actions preserve metadata and enforce queue limits" {
+    let h = SimHost.new()
+    let rename = TeleHostUiAction { kind: TELE_UI_ACT_RENAME_DEVICE, flags: 3 }
+    let ticket = TeleHostUiAction { kind: TELE_UI_ACT_PAIR_TICKET }
+    assert h.ui_poll_text()? is .None
+    h.push_ui_text_action(rename, "Café")?
+    h.push_ui_text_action(ticket, "ticket")?
+    assert h.ui_poll_text()? == .Some((rename, "Café"))
+    assert h.ui_poll_text()? == .Some((ticket, "ticket"))
+    assert h.ui_poll_text()? is .None
+    let bytes = [97u8; 4097]
+    let oversized = std.bytes.to_str(bytes) ?? fail HostError.InvalidArg
+    assert try {
+        let _ = h.push_ui_text_action(rename, "")?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.push_ui_text_action(rename, oversized)?
+        false
+    } catch {
+        HostError.InvalidArg => true,
+        e => fail e,
+    }
+    let limit = std.bytes.to_str(bytes[..4096]) ?? fail HostError.InvalidArg
+    h.push_ui_text_action(ticket, limit)?
+    let i: u32 = 1
+    while i < 16 {
+        h.push_ui_text_action(rename, "name")?
+        i += 1
+    }
+    assert try {
+        let _ = h.push_ui_text_action(ticket, "extra")?
+        false
+    } catch {
+        HostError.Busy => true,
+        e => fail e,
+    }
+    assert h.ui_poll_text()? == .Some((ticket, limit))
+    h.push_ui_text_action(ticket, "extra")?
+    h.close()?
+    assert try {
+        let _ = h.push_ui_text_action(rename, "name")?
+        false
+    } catch {
+        HostError.Closed => true,
+        e => fail e,
+    }
+    assert try {
+        let _ = h.ui_poll_text()?
+        false
+    } catch {
+        HostError.Closed => true,
+        e => fail e,
+    }
+}
