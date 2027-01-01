@@ -15,6 +15,7 @@ priv fn help_text() -> str {
         "  pair-cancel",
         "  role [bidirectional|receive-only|control-only]",
         "  focus <peer-or-name|local>",
+        "  bt-pair PEER",
         "  revoke PEER-HEX",
         "  layout show",
         "  layout snap PEER left|right|top|bottom [OFFSET]",
@@ -74,7 +75,7 @@ priv fn valid_shape(words: Vec<str>) -> bool {
         "daemon" | "setup" | "doctor" | "status" | "ticket" => n == 1,
         "pair-wait" | "pair-cancel" => n == 1,
         "role" | "accept" | "locate" => n == 1 || n == 2,
-        "focus" => n >= 2,
+        "focus" | "bt-pair" => n >= 2,
         "pair" | "revoke" | "away" | "menubar" => n == 2,
         "auto-position" => n == 3,
         "display" => n == 3 && (words[1] == "open" || words[1] == "close"),
@@ -160,7 +161,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
         else if arg.starts_with("-") && !(verb == "layout" && words.len() == 4 && digits(arg[1..arg.len()])) {
             return error("unexpected option $arg")
         } else {
-            if arg.trim().is_empty() || (verb != "focus" && arg.contains(" ")) { return error("expected a single argument or peer ID") }
+            if arg.trim().is_empty() || (verb != "focus" && verb != "bt-pair" && arg.contains(" ")) { return error("expected a single argument or peer ID") }
             words.push(arg.clone())
         }
     }

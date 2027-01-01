@@ -113,6 +113,7 @@ pub enum ControlMsg {
     FileDragOffer { transfer_id: u64, entries: Vec<FileEntryMeta> },
     FileDragChunk { transfer_id: u64, file_idx: u32, offset: u64, data: Vec<u8> },
     FileDragComplete { transfer_id: u64, ok: bool },
+    BtTransportInfo { bt_addr: [u8; 6], l2cap_psm: u16, ble_token: [u8; 8], session_key: [u8; 32], caps: u8, want_bt_pair: bool },
 }
 
 pub fn ControlMsg.kind(msg: ControlMsg) -> u8 {
@@ -133,6 +134,7 @@ pub fn ControlMsg.kind(msg: ControlMsg) -> u8 {
         .FileDragOffer { .. } => CONTROL_FILE_DRAG_OFFER,
         .FileDragChunk { .. } => CONTROL_FILE_DRAG_CHUNK,
         .FileDragComplete { .. } => CONTROL_FILE_DRAG_COMPLETE,
+        .BtTransportInfo { .. } => CONTROL_BT_TRANSPORT_INFO,
     }
 }
 
@@ -235,6 +237,14 @@ pub fn encode_control_into(msg: ControlMsg, mut out: Vec<u8>) fails { ProtoError
         .FileDragComplete { transfer_id, ok } => {
             out.push_u64_be(transfer_id)
             push_bool(mut out, ok)
+        },
+        .BtTransportInfo { bt_addr, l2cap_psm, ble_token, session_key, caps, want_bt_pair } => {
+            out.push_bytes(bt_addr)
+            out.push_u16_be(l2cap_psm)
+            out.push_bytes(ble_token)
+            out.push_bytes(session_key)
+            out.push(caps)
+            push_bool(mut out, want_bt_pair)
         },
     }
     let len = out.len() - start - 4
@@ -362,6 +372,15 @@ pub fn try_decode_control_prefix(buf: [u8]) -> Option<(ControlMsg, u64)> fails {
             let transfer_id = read_u64(mut r)?
             let ok = read_bool(mut r)?
             .FileDragComplete { transfer_id, ok }
+        },
+        CONTROL_BT_TRANSPORT_INFO => {
+            let bt_addr = read_bytes6(mut r)?
+            let l2cap_psm = read_u16(mut r)?
+            let ble_token = read_bytes8(mut r)?
+            let session_key = read_bytes32(mut r)?
+            let caps = read_u8(mut r)?
+            let want_bt_pair = read_bool(mut r)?
+            .BtTransportInfo { bt_addr, l2cap_psm, ble_token, session_key, caps, want_bt_pair }
         },
         _ => fail ProtoError.UnknownControlKind { kind: tag },
     }

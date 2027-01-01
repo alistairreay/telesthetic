@@ -38,6 +38,7 @@ pub const CONTROL_CLIPBOARD_ACK: u8 = 13
 pub const CONTROL_FILE_DRAG_OFFER: u8 = 14
 pub const CONTROL_FILE_DRAG_CHUNK: u8 = 15
 pub const CONTROL_FILE_DRAG_COMPLETE: u8 = 16
+pub const CONTROL_BT_TRANSPORT_INFO: u8 = 17
 
 pub const EDGE_LEFT: u8 = 0
 pub const EDGE_RIGHT: u8 = 1
@@ -204,6 +205,24 @@ priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { ProtoError } {
 
 priv fn read_bytes32(mut r: std.bytes.Reader) -> [u8; 32] fails { ProtoError } {
     if r.take(32) is .Some(bytes) { return PeerId.from_slice(bytes)?.bytes }
+    fail ProtoError.Truncated
+}
+
+priv fn read_bytes6(mut r: std.bytes.Reader) -> [u8; 6] fails { ProtoError } {
+    if r.take(6) is .Some(bytes) {
+        let out: [u8; 6] = [0; 6]
+        for i in 0..6 { out[i] = bytes[i] }
+        return out
+    }
+    fail ProtoError.Truncated
+}
+
+priv fn read_bytes8(mut r: std.bytes.Reader) -> [u8; 8] fails { ProtoError } {
+    if r.take(8) is .Some(bytes) {
+        let out: [u8; 8] = [0; 8]
+        for i in 0..8 { out[i] = bytes[i] }
+        return out
+    }
     fail ProtoError.Truncated
 }
 

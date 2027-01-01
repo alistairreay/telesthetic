@@ -1,0 +1,94 @@
+namespace tele_proto
+
+test "SipHash-2-4 matches official RFC/Aumasson-Bernstein vector" {
+    // Official SipHash-2-4 test vector for key 00..0f and 15-byte message 00..0e: 0xa129ca6149be45e5.
+    let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let k0 = std.bytes.load_u64_le(key, 0)
+    let k1 = std.bytes.load_u64_le(key, 8)
+    let msg: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    assert siphash24(k0, k1, msg) == 0xa129ca6149be45e5u64
+}
+
+test "derive_bt_session_key is symmetric across peer ordering" {
+    let a = PeerId.from_bytes([1u8; 32])
+    let b = PeerId.from_bytes([2u8; 32])
+    let sa: [u8; 32] = [0x11u8; 32]
+    let sb: [u8; 32] = [0x22u8; 32]
+    let k1 = derive_bt_session_key(a, b, sa, sb)
+    let k2 = derive_bt_session_key(b, a, sb, sa)
+    assert k1 == k2
+    let sc: [u8; 32] = [0x23u8; 32]
+    assert derive_bt_session_key(a, b, sa, sc) != k1
+}
+
+priv fn bt_error(buf: [u8], key: [u8; 32]) -> Option<ProtoError> {
+    try {
+        let _ = decode_bt_kvm(buf, key)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "compact 20-byte BT KVM round-trip for every kind, tamper and key rejection" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = (i * 7 + 3).to_u8() }
+    let wrong_key = key
+    wrong_key[31] ^= 1
+
+    let samples: Vec<BtKvmPayload> = [
+        .PointerMotion { dx: -1234, dy: 4321, seq_dup: 2, tx_us_lo: 0x12345678 },
+        .PointerAbs { x: -1024, y: 768, display_id: 3, tx_us_lo: 0x9abcdef0 },
+        .MouseButton { button: 2, pressed: true, tx_us_lo: 424242 },
+        .Scroll { dx_256: -51200, dy_256: 76800, smooth: true },
+        .Key { scancode: 464, pressed: true, modifiers: 0x001f0000, tx_us_lo: 999999 },
+        .TrackpadGesture { kind: 31, phase: 2, dx: -120, dy: 45, scale_milli: 1050, rotation_milli: -30 },
+        .Ping { tx_us_lo: 0x0badc0de, lane_hint: 2 },
+        .Pong { echo_us_lo: 0x0badc0de, rx_lane: 1 },
+    ]
+    let seq: u32 = 100
+    for payload in samples {
+        let frame = BtKvmFrame.new(seq, payload)
+        let raw = encode_bt_kvm(frame, key)
+        assert raw.len() == 20
+        assert (raw[0] & BT_KVM_MAGIC_MASK) == BT_KVM_MAGIC
+        let decoded = decode_bt_kvm(raw, key)?
+        assert decoded == frame
+
+        // Wrong session key MUST be rejected.
+        assert bt_error(raw, wrong_key) == .Some(ProtoError.InvalidField { code: BT_KVM_MAGIC })
+
+        // Tampering ANY single byte (header, seq, payload, or tag) MUST be rejected.
+        for bit_idx in 0u64..20 {
+            let tampered = raw
+            tampered[bit_idx] ^= 1
+            assert bt_error(tampered, key).is_some()
+        }
+
+        // Truncated or trailing bytes MUST be rejected.
+        assert bt_error(raw[0..19], key) == .Some(ProtoError.Truncated)
+        let long = Vec.new<u8>()
+        long.push_bytes(raw)
+        long.push(0)
+        assert bt_error(long, key) == .Some(ProtoError.TrailingBytes { count: 1 })
+        seq += 1
+    }
+}
+
+test "datagram <-> BtKvmFrame conversion preserves KVM input fidelity" {
+    let key: [u8; 32] = [5u8; 32]
+    let d1 = Datagram.new(77, 1000005000, .PointerAbs { x: -512, y: 384, display_id: 2 })
+    let f1 = bt_kvm_from_datagram(d1) ?? { assert false; BtKvmFrame.new(0, .Ping { tx_us_lo: 0, lane_hint: 0 }) }
+    let wire = encode_bt_kvm(f1, key)
+    let dec = decode_bt_kvm(wire, key)?
+    assert dec.seq == 77
+    assert dec.payload.tx_us_lo() == .Some(1000005000u32)
+    let back = datagram_from_bt_kvm(dec, 1000005000) ?? { assert false; d1 }
+    assert back == d1
+
+    // Out-of-i16-range coordinates cleanly return None (fall back to Wi-Fi QUIC).
+    let huge = Datagram.new(78, 10, .PointerAbs { x: 40000, y: 0, display_id: 1 })
+    assert bt_kvm_from_datagram(huge).is_none()
+
+    // Non-KVM datagrams (Heartbeat) return None.
+    let hb = Datagram.new(79, 10, .Heartbeat { tx_us: 1, echo_us: 0, ble_rssi_dbm: -50, path_mask: 1 })
+    assert bt_kvm_from_datagram(hb).is_none()
+}

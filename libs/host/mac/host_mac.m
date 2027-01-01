@@ -288,6 +288,7 @@ void tele_mac_host_release(TeleMacHost *h) {
     }
     os_unfair_lock_unlock(&registry);
     @autoreleasepool {
+        tele_mac_bt_shutdown(h);
         tele_mac_ui_shutdown(h);
         tele_mac_share_shutdown(h);
         tele_mac_audio_sensor_shutdown(h);
@@ -337,6 +338,7 @@ uint32_t tele_host_init(uint8_t headless) {
         tele_mac_audio_sensor_init(h);
         tele_mac_share_init(h);
         tele_mac_ui_init(h);
+        tele_mac_bt_init(h);
     }
     os_unfair_lock_lock(&registry);
     h->active = 1;

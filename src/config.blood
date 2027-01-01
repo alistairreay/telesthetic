@@ -1,6 +1,6 @@
 namespace tele_core
 
-pub const TELE_VERSION: str = "0.1.5"
+pub const TELE_VERSION: str = "0.1.6"
 @derive(Copy, Show)
 pub enum CoreError { Config, Identity, Network, Host, Storage }
 

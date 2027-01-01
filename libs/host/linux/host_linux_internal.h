@@ -160,6 +160,7 @@ typedef struct TeleLinuxHost {
     Xid clip_window, clip_atoms[12];
 
     void *dbus, *connection;
+    void *bt;
     char *state_json;
     size_t state_json_len, state_json_cap;
     uint32_t glow_edge_mask;
@@ -194,6 +195,8 @@ void tele_linux_share_init(TeleLinuxHost *);
 void tele_linux_share_shutdown(TeleLinuxHost *);
 void tele_linux_ui_init(TeleLinuxHost *);
 void tele_linux_ui_shutdown(TeleLinuxHost *);
+void tele_linux_bt_init(TeleLinuxHost *);
+void tele_linux_bt_shutdown(TeleLinuxHost *);
 
 static inline void *tele_open(const char *name) {
     return dlopen(name, RTLD_NOW | RTLD_LOCAL);

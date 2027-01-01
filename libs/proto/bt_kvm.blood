@@ -1,0 +1,357 @@
+namespace tele_proto
+
+pub const BT_KVM_FRAME_LEN: u64 = 20
+pub const BT_KVM_MAGIC: u8 = 176
+pub const BT_KVM_MAGIC_MASK: u8 = 240
+
+pub const BT_KVM_POINTER_MOTION: u8 = 1
+pub const BT_KVM_POINTER_ABS: u8 = 2
+pub const BT_KVM_MOUSE_BUTTON: u8 = 3
+pub const BT_KVM_SCROLL: u8 = 4
+pub const BT_KVM_KEY: u8 = 5
+pub const BT_KVM_TRACKPAD_GESTURE: u8 = 6
+pub const BT_KVM_PING: u8 = 7
+pub const BT_KVM_PONG: u8 = 8
+
+pub const BT_CAP_L2CAP_CLIENT: u8 = 1
+pub const BT_CAP_L2CAP_SERVER: u8 = 2
+pub const BT_CAP_BLE_CENTRAL: u8 = 4
+pub const BT_CAP_BLE_PERIPHERAL: u8 = 8
+pub const BT_CAP_SSP_PAIR: u8 = 16
+
+@derive(Copy, Eq, Show)
+pub enum BtKvmPayload {
+    PointerMotion { dx: i16, dy: i16, seq_dup: u8, tx_us_lo: u32 },
+    PointerAbs { x: i16, y: i16, display_id: u16, tx_us_lo: u32 },
+    MouseButton { button: u16, pressed: bool, tx_us_lo: u32 },
+    Scroll { dx_256: i32, dy_256: i32, smooth: bool },
+    Key { scancode: u16, pressed: bool, modifiers: u32, tx_us_lo: u32 },
+    TrackpadGesture { kind: u8, phase: u8, dx: i16, dy: i16, scale_milli: i16, rotation_milli: i16 },
+    Ping { tx_us_lo: u32, lane_hint: u8 },
+    Pong { echo_us_lo: u32, rx_lane: u8 },
+}
+
+pub fn BtKvmPayload.kind(p: BtKvmPayload) -> u8 {
+    match p {
+        .PointerMotion { .. } => BT_KVM_POINTER_MOTION,
+        .PointerAbs { .. } => BT_KVM_POINTER_ABS,
+        .MouseButton { .. } => BT_KVM_MOUSE_BUTTON,
+        .Scroll { .. } => BT_KVM_SCROLL,
+        .Key { .. } => BT_KVM_KEY,
+        .TrackpadGesture { .. } => BT_KVM_TRACKPAD_GESTURE,
+        .Ping { .. } => BT_KVM_PING,
+        .Pong { .. } => BT_KVM_PONG,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BtKvmFrame {
+    pub seq: u32,
+    pub payload: BtKvmPayload,
+}
+
+pub fn BtKvmFrame.new(seq: u32, payload: BtKvmPayload) -> BtKvmFrame {
+    BtKvmFrame { seq, payload }
+}
+
+pub fn derive_bt_session_key(a: PeerId, b: PeerId, share_a: [u8; 32], share_b: [u8; 32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update("telesthetic-bt-kvm-key-v1")
+    if a < b {
+        h.update(a.bytes)
+        h.update(share_a)
+        h.update(b.bytes)
+        h.update(share_b)
+    } else {
+        h.update(b.bytes)
+        h.update(share_b)
+        h.update(a.bytes)
+        h.update(share_a)
+    }
+    h.finish()
+}
+
+@overflow(wrap)
+priv fn rotl64(x: u64, b: u32) -> u64 {
+    (x << b) | (x >> (64u32 - b))
+}
+
+@overflow(wrap)
+priv fn sip_round(mut v0: u64, mut v1: u64, mut v2: u64, mut v3: u64) {
+    v0 += v1
+    v1 = rotl64(v1, 13)
+    v1 ^= v0
+    v0 = rotl64(v0, 32)
+    v2 += v3
+    v3 = rotl64(v3, 16)
+    v3 ^= v2
+    v0 += v3
+    v3 = rotl64(v3, 21)
+    v3 ^= v0
+    v2 += v1
+    v1 = rotl64(v1, 17)
+    v1 ^= v2
+    v2 = rotl64(v2, 32)
+}
+
+/// SipHash-2-4 over an arbitrary byte slice, returning the 64-bit MAC.
+@overflow(wrap)
+pub fn siphash24(k0: u64, k1: u64, msg: [u8]) -> u64 {
+    let v0: u64 = 0x736f6d6570736575u64 ^ k0
+    let v1: u64 = 0x646f72616e646f6du64 ^ k1
+    let v2: u64 = 0x6c7967656e657261u64 ^ k0
+    let v3: u64 = 0x7465646279746573u64 ^ k1
+    let full = msg.len() / 8
+    for i in 0u64..full {
+        let m = std.bytes.load_u64_le(msg, i * 8)
+        v3 ^= m
+        sip_round(mut v0, mut v1, mut v2, mut v3)
+        sip_round(mut v0, mut v1, mut v2, mut v3)
+        v0 ^= m
+    }
+    let b: u64 = (msg.len() & 255) << 56
+    let base = full * 8
+    let rem = msg.len() - base
+    for j in 0u64..rem {
+        b |= msg[base + j].to_u64() << (j * 8).to_u32()
+    }
+    v3 ^= b
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    v0 ^= b
+    v2 ^= 0xffu64
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    sip_round(mut v0, mut v1, mut v2, mut v3)
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// Fold 32-byte session key into SipHash-2-4 (k0, k1) and take low 32 bits of MAC.
+pub fn bt_kvm_auth_tag(session_key: [u8; 32], header_and_body: [u8]) -> u32 {
+    let k0 = std.bytes.load_u64_le(session_key, 0) ^ std.bytes.load_u64_le(session_key, 16)
+    let k1 = std.bytes.load_u64_le(session_key, 8) ^ std.bytes.load_u64_le(session_key, 24)
+    (siphash24(k0, k1, header_and_body) & 0xffffffffu64).to_u32()
+}
+
+priv fn put_u16_be(mut buf: [u8; 20], at: u64, v: u16) {
+    buf[at] = ((v >> 8) & 255).to_u8()
+    buf[at + 1] = (v & 255).to_u8()
+}
+
+priv fn put_i16_be(mut buf: [u8; 20], at: u64, v: i16) {
+    put_u16_be(mut buf, at, (v.to_i32().cast_unsigned() & 65535u32).to_u16())
+}
+
+priv fn put_u32_be(mut buf: [u8; 20], at: u64, v: u32) {
+    buf[at] = ((v >> 24) & 255).to_u8()
+    buf[at + 1] = ((v >> 16) & 255).to_u8()
+    buf[at + 2] = ((v >> 8) & 255).to_u8()
+    buf[at + 3] = (v & 255).to_u8()
+}
+
+priv fn put_i32_be(mut buf: [u8; 20], at: u64, v: i32) {
+    put_u32_be(mut buf, at, v.cast_unsigned())
+}
+
+priv fn get_u16_be(buf: [u8], at: u64) -> u16 {
+    (buf[at].to_u16() << 8) | buf[at + 1].to_u16()
+}
+
+priv fn get_i16_be(buf: [u8], at: u64) -> i16 {
+    let raw = get_u16_be(buf, at).to_i32()
+    (if raw >= 32768 { raw - 65536 } else { raw }).to_i16()
+}
+
+priv fn get_i32_be(buf: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_be(buf, at).cast_signed()
+}
+
+priv fn parse_flag(v: u8) -> bool fails { ProtoError } {
+    if v > 1 { fail ProtoError.InvalidBool { value: v } }
+    v == 1
+}
+
+/// Encode a single compact 20-byte authenticated KVM frame (fits in 1 BT 4.0 ATT payload).
+pub fn encode_bt_kvm(frame: BtKvmFrame, session_key: [u8; 32]) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    out[0] = BT_KVM_MAGIC | (frame.payload.kind() & 15)
+    put_u32_be(mut out, 1, frame.seq)
+    match frame.payload {
+        .PointerMotion { dx, dy, seq_dup, tx_us_lo } => {
+            put_i16_be(mut out, 5, dx)
+            put_i16_be(mut out, 7, dy)
+            out[9] = seq_dup
+            put_u32_be(mut out, 12, tx_us_lo)
+        },
+        .PointerAbs { x, y, display_id, tx_us_lo } => {
+            put_i16_be(mut out, 5, x)
+            put_i16_be(mut out, 7, y)
+            put_u16_be(mut out, 9, display_id)
+            put_u32_be(mut out, 12, tx_us_lo)
+        },
+        .MouseButton { button, pressed, tx_us_lo } => {
+            put_u16_be(mut out, 5, button)
+            out[7] = if pressed { 1 } else { 0 }
+            put_u32_be(mut out, 12, tx_us_lo)
+        },
+        .Scroll { dx_256, dy_256, smooth } => {
+            put_i32_be(mut out, 5, dx_256)
+            put_i32_be(mut out, 9, dy_256)
+            out[13] = if smooth { 1 } else { 0 }
+        },
+        .Key { scancode, pressed, modifiers, tx_us_lo } => {
+            put_u16_be(mut out, 5, scancode)
+            out[7] = if pressed { 1 } else { 0 }
+            put_u32_be(mut out, 8, modifiers)
+            put_u32_be(mut out, 12, tx_us_lo)
+        },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } => {
+            out[5] = kind
+            out[6] = phase
+            put_i16_be(mut out, 7, dx)
+            put_i16_be(mut out, 9, dy)
+            put_i16_be(mut out, 11, scale_milli)
+            put_i16_be(mut out, 13, rotation_milli)
+        },
+        .Ping { tx_us_lo, lane_hint } => {
+            put_u32_be(mut out, 5, tx_us_lo)
+            out[9] = lane_hint
+        },
+        .Pong { echo_us_lo, rx_lane } => {
+            put_u32_be(mut out, 5, echo_us_lo)
+            out[9] = rx_lane
+        },
+    }
+    let tag = bt_kvm_auth_tag(session_key, out[0..16])
+    put_u32_be(mut out, 16, tag)
+    out
+}
+
+/// Authenticate and decode a 20-byte compact KVM frame. Rejects wrong length, bad magic, or MAC mismatch.
+pub fn decode_bt_kvm(buf: [u8], session_key: [u8; 32]) -> BtKvmFrame fails { ProtoError } {
+    if buf.len() < BT_KVM_FRAME_LEN { fail ProtoError.Truncated }
+    if buf.len() > BT_KVM_FRAME_LEN { fail ProtoError.TrailingBytes { count: buf.len() - BT_KVM_FRAME_LEN } }
+    if (buf[0] & BT_KVM_MAGIC_MASK) != BT_KVM_MAGIC {
+        fail ProtoError.UnsupportedVersion { got: buf[0] }
+    }
+    let expected = bt_kvm_auth_tag(session_key, buf[0..16])
+    let got_tag = std.bytes.load_u32_be(buf, 16)
+    if (expected ^ got_tag) != 0 {
+        fail ProtoError.InvalidField { code: BT_KVM_MAGIC }
+    }
+    let kind = buf[0] & 15
+    let seq = std.bytes.load_u32_be(buf, 1)
+    let payload: BtKvmPayload = match kind {
+        BT_KVM_POINTER_MOTION => .PointerMotion {
+            dx: get_i16_be(buf, 5),
+            dy: get_i16_be(buf, 7),
+            seq_dup: buf[9],
+            tx_us_lo: std.bytes.load_u32_be(buf, 12),
+        },
+        BT_KVM_POINTER_ABS => .PointerAbs {
+            x: get_i16_be(buf, 5),
+            y: get_i16_be(buf, 7),
+            display_id: get_u16_be(buf, 9),
+            tx_us_lo: std.bytes.load_u32_be(buf, 12),
+        },
+        BT_KVM_MOUSE_BUTTON => .MouseButton {
+            button: get_u16_be(buf, 5),
+            pressed: parse_flag(buf[7])?,
+            tx_us_lo: std.bytes.load_u32_be(buf, 12),
+        },
+        BT_KVM_SCROLL => .Scroll {
+            dx_256: get_i32_be(buf, 5),
+            dy_256: get_i32_be(buf, 9),
+            smooth: parse_flag(buf[13])?,
+        },
+        BT_KVM_KEY => .Key {
+            scancode: get_u16_be(buf, 5),
+            pressed: parse_flag(buf[7])?,
+            modifiers: std.bytes.load_u32_be(buf, 8),
+            tx_us_lo: std.bytes.load_u32_be(buf, 12),
+        },
+        BT_KVM_TRACKPAD_GESTURE => .TrackpadGesture {
+            kind: buf[5],
+            phase: buf[6],
+            dx: get_i16_be(buf, 7),
+            dy: get_i16_be(buf, 9),
+            scale_milli: get_i16_be(buf, 11),
+            rotation_milli: get_i16_be(buf, 13),
+        },
+        BT_KVM_PING => .Ping {
+            tx_us_lo: std.bytes.load_u32_be(buf, 5),
+            lane_hint: buf[9],
+        },
+        BT_KVM_PONG => .Pong {
+            echo_us_lo: std.bytes.load_u32_be(buf, 5),
+            rx_lane: buf[9],
+        },
+        _ => fail ProtoError.UnknownDatagramKind { kind },
+    }
+    BtKvmFrame { seq, payload }
+}
+
+priv fn fits_i16(v: i32) -> bool { v >= -32768 && v <= 32767 }
+
+/// Convert a KVM input Datagram into a compact 20-byte BtKvmFrame when representable.
+pub fn bt_kvm_from_datagram(pkt: Datagram) -> Option<BtKvmFrame> {
+    let tx_lo = (pkt.timestamp_us & 0xffffffffu64).to_u32()
+    let payload: BtKvmPayload = match pkt.payload {
+        .PointerMotion { dx, dy, seq_dup } => {
+            if !fits_i16(dx) || !fits_i16(dy) { return .None }
+            .PointerMotion { dx: dx.to_i16(), dy: dy.to_i16(), seq_dup, tx_us_lo: tx_lo }
+        },
+        .PointerAbs { x, y, display_id } => {
+            if !fits_i16(x) || !fits_i16(y) || display_id > 65535 { return .None }
+            .PointerAbs { x: x.to_i16(), y: y.to_i16(), display_id: display_id.to_u16(), tx_us_lo: tx_lo }
+        },
+        .MouseButton { button, pressed } => .MouseButton { button, pressed, tx_us_lo: tx_lo },
+        .Scroll { dx_256, dy_256, smooth } => .Scroll { dx_256, dy_256, smooth },
+        .Key { scancode, pressed, modifiers } => {
+            if scancode > 65535 { return .None }
+            .Key { scancode: scancode.to_u16(), pressed, modifiers, tx_us_lo: tx_lo }
+        },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } => {
+            if !fits_i16(dx) || !fits_i16(dy) || !fits_i16(scale_milli) || !fits_i16(rotation_milli) {
+                return .None
+            }
+            .TrackpadGesture {
+                kind, phase,
+                dx: dx.to_i16(), dy: dy.to_i16(),
+                scale_milli: scale_milli.to_i16(), rotation_milli: rotation_milli.to_i16(),
+            }
+        },
+        _ => return .None,
+    }
+    .Some(BtKvmFrame { seq: pkt.seq, payload })
+}
+
+/// Extract low-32-bit sender timestamp from a BtKvmPayload if carried.
+pub fn BtKvmPayload.tx_us_lo(p: BtKvmPayload) -> Option<u32> {
+    match p {
+        .PointerMotion { tx_us_lo, .. } => .Some(tx_us_lo),
+        .PointerAbs { tx_us_lo, .. } => .Some(tx_us_lo),
+        .MouseButton { tx_us_lo, .. } => .Some(tx_us_lo),
+        .Key { tx_us_lo, .. } => .Some(tx_us_lo),
+        .Ping { tx_us_lo, .. } => .Some(tx_us_lo),
+        _ => .None,
+    }
+}
+
+/// Convert a decoded input BtKvmFrame back into a Datagram with reconstructed timestamp.
+pub fn datagram_from_bt_kvm(frame: BtKvmFrame, timestamp_us: u64) -> Option<Datagram> {
+    let payload: DatagramPayload = match frame.payload {
+        .PointerMotion { dx, dy, seq_dup, .. } => .PointerMotion { dx: dx.to_i32(), dy: dy.to_i32(), seq_dup },
+        .PointerAbs { x, y, display_id, .. } => .PointerAbs { x: x.to_i32(), y: y.to_i32(), display_id: display_id.to_u32() },
+        .MouseButton { button, pressed, .. } => .MouseButton { button, pressed },
+        .Scroll { dx_256, dy_256, smooth } => .Scroll { dx_256, dy_256, smooth },
+        .Key { scancode, pressed, modifiers, .. } => .Key { scancode: scancode.to_u32(), pressed, modifiers },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } => .TrackpadGesture {
+            kind, phase, dx: dx.to_i32(), dy: dy.to_i32(),
+            scale_milli: scale_milli.to_i32(), rotation_milli: rotation_milli.to_i32(),
+        },
+        _ => return .None,
+    }
+    .Some(Datagram.new(frame.seq, timestamp_us, move payload))
+}

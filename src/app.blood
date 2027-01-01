@@ -74,6 +74,7 @@ pub fn LiveDaemon.start(config: AppConfig) -> LiveDaemon
     coord.nonce = std.bytes.load_u64_le(bytes, 0)
     coord.serial = std.bytes.load_u32_le(bytes, 8) & 2147483647
     coord.host_caps = host.capabilities()
+    coord.init_bt_from_host(host)
     for n in mut coord.layout.peers {
         if n.peer_key == keys.public_key.to_hex() {
             n.name = config.device_name.clone()
@@ -144,6 +145,7 @@ priv fn perform(mut c: Coordinator, h: tele_host.LiveHost, op: HostOp)
             if c.viewers.remove(sid) is .Some(v) { if (try h.viewer_close(v)).is_err() { c.dirty = true } }
             if c.virtuals.remove(sid) is .Some(d) { h.destroy_virtual_display(d)? }
         },
+        _ => { let _ = perform_bt_op(h, op)? },
     }
 }
 
@@ -200,6 +202,7 @@ priv fn simulate(mut c: Coordinator, mut h: tele_host.SimHost, op: HostOp)
             if c.viewers.remove(sid) is .Some(v) { if (try h.viewer_close(v)).is_err() { c.dirty = true } }
             if c.virtuals.remove(sid) is .Some(d) { h.destroy_virtual_display(d)? }
         },
+        _ => { let _ = simulate_bt_op(mut h, op)? },
     }
 }
 
@@ -261,6 +264,7 @@ pub fn Coordinator.on_net_event(mut c: Coordinator, event: tele_net.NetEvent, no
             if c.trust.is_trusted(peer_id) {
                 let _ = tele_layout.set_peer_online(mut c.layout, peer_id.to_hex(), true)
                 c.announce(peer_id)
+                c.send_bt_info(peer_id, false)
                 c.capture()
                 c.schedule_locate(peer_id, now, false)
             }
@@ -383,6 +387,7 @@ priv fn LiveDaemon.flush(mut d: LiveDaemon)
 }
 
 priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.HostFfi, std.sys.Random } {
+    d.poll_bt(now)
     if (try d.host.ui_pump(0)).is_err() { d.coord.dirty = true }
     for _ in 0..32 {
         let .Ok(.Some(a)) = try d.host.ui_poll_action() else { break }
@@ -536,6 +541,7 @@ priv fn LiveDaemon.stats(mut d: LiveDaemon, now: u64) needs { tele_net.IrohFfi, 
         d.last_stats_sig = sig
         if d.coord.owner == .Local { d.coord.dirty = true }
     }
+    d.stats_bt()
     d.coord.refresh_away()
     d.last_stats = now
 }
@@ -696,6 +702,11 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
         if args[1] != "on" && args[1] != "off" { return "expected on, off or list" }
         c.set_away_mode(args[1] == "on", now)
         return "ok"
+    }
+    if verb == "bt-pair" {
+        let query = std.text.join(args.slice(1, n), " ")
+        let .Some(bid) = c.resolve_peer(query) else { return "unknown or ambiguous peer" }
+        return match c.request_bt_pair_peer(bid, now) { .Ok(s) => s, .Err(e) => e }
     }
     let index: u64 = if verb == "display" || verb == "layout" { 2 } else { 1 }
     if index >= n { return "missing peer" }

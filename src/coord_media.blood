@@ -322,6 +322,7 @@ priv fn Coordinator.play(mut c: Coordinator, i: u64, now: u64) {
 
 pub fn Coordinator.tick(mut c: Coordinator, now: u64) {
     c.tick_jitter_mitigation(now)
+    c.tick_bt(now)
     c.check_remote_liveness(now)
     if c.pending.is_some() && c.pairing.state is .Idle {
         if c.wait_since == 0 { c.wait_since = now }

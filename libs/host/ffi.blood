@@ -59,6 +59,23 @@ pub const TELE_UI_ACT_CLOSE_DISPLAY: u32 = 15
 pub const TELE_UI_ACT_TOGGLE_MENUBAR: u32 = 16
 pub const TELE_UI_ACT_SWITCH_ROLE: u32 = 17
 pub const TELE_UI_ACT_FOCUS_PEER: u32 = 18
+pub const TELE_UI_ACT_BT_PAIR: u32 = 19
+
+pub const TELE_BT_KVM_PSM_DEFAULT: u16 = 4097
+pub const TELE_BT_LANE_NONE: u8 = 0
+pub const TELE_BT_LANE_BLE_GATT: u8 = 1
+pub const TELE_BT_LANE_L2CAP: u8 = 2
+
+pub const TELE_BT_CAP_L2CAP_CLIENT: u8 = 1
+pub const TELE_BT_CAP_L2CAP_SERVER: u8 = 2
+pub const TELE_BT_CAP_BLE_CENTRAL: u8 = 4
+pub const TELE_BT_CAP_BLE_PERIPHERAL: u8 = 8
+pub const TELE_BT_CAP_SSP_PAIR: u8 = 16
+
+pub const TELE_BT_PAIR_IDLE: u8 = 0
+pub const TELE_BT_PAIR_IN_PROGRESS: u8 = 1
+pub const TELE_BT_PAIR_PAIRED: u8 = 2
+pub const TELE_BT_PAIR_FAILED: u8 = 3
 
 @repr(C) @derive(Copy, Eq)
 pub struct TeleHostClock {
@@ -161,6 +178,54 @@ pub struct TeleHostUiAction {
     pub _pad: u32 = 0
 }
 
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostBtLocalInfo {
+    pub bt_addr: [u8; 6] = [0; 6]
+    pub l2cap_psm: u16 = 0
+    pub ble_token: [u8; 8] = [0; 8]
+    pub caps: u8 = 0
+    pub powered: u8 = 0
+    pub authorized: u8 = 0
+    pub pairing_window: u8 = 0
+    pub _pad: [u8; 4] = [0; 4]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostBtPeerConfig {
+    pub bt_addr: [u8; 6] = [0; 6]
+    pub l2cap_psm: u16 = 0
+    pub ble_token: [u8; 8] = [0; 8]
+    pub caps: u8 = 0
+    pub enable_l2cap: u8 = 0
+    pub enable_ble_gatt: u8 = 0
+    pub _pad: [u8; 5] = [0; 5]
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostBtFrame {
+    pub data: [u8; 20] = [0; 20]
+    pub len: u8 = 0
+    pub lane: u8 = 0
+    pub _pad: [u8; 2] = [0; 2]
+    pub peer_lo: u32 = 0
+    pub peer_hi: u32 = 0
+    pub timestamp_us: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct TeleHostBtPeerStats {
+    pub active_lane: u8 = 0
+    pub l2cap_connected: u8 = 0
+    pub ble_connected: u8 = 0
+    pub classic_paired: u8 = 0
+    pub pairing_state: u8 = 0
+    pub _pad: [u8; 3] = [0; 3]
+    pub tx_frames: u32 = 0
+    pub rx_frames: u32 = 0
+    pub tx_drops: u32 = 0
+    pub rssi_dbm: i32 = -127
+}
+
 pub shareable extern service HostFfi {
     fn init(headless: u8) -> u32 = "tele_host_init"
     fn shutdown(host: u32) -> i32 = "tele_host_shutdown"
@@ -197,4 +262,11 @@ pub shareable extern service HostFfi {
     fn ui_poll_action(host: u32, mut out_action: TeleHostUiAction) -> i32 = "tele_host_ui_poll_action"
     fn ui_poll_text(host: u32, mut out_meta: TeleHostUiAction, mut out_utf8: [u8]) -> i32 = "tele_host_ui_poll_text"
     fn ui_pump(host: u32, timeout_ms: u32) -> i32 = "tele_host_ui_pump"
+    fn bt_local_info(host: u32, mut out_info: TeleHostBtLocalInfo) -> i32 = "tele_host_bt_local_info"
+    fn bt_set_peer(host: u32, peer_id: [u8], cfg: TeleHostBtPeerConfig) -> i32 = "tele_host_bt_set_peer"
+    fn bt_request_pair(host: u32, peer_id: [u8], bt_addr: [u8], timeout_sec: u32) -> i32 = "tele_host_bt_request_pair"
+    fn bt_send_frame(host: u32, peer_id: [u8], frame: [u8]) -> i32 = "tele_host_bt_send_frame"
+    fn bt_poll_frame(host: u32, mut out_frames: [TeleHostBtFrame]) -> i32 = "tele_host_bt_poll_frame"
+    fn bt_peer_stats(host: u32, peer_id: [u8], mut out_stats: TeleHostBtPeerStats) -> i32 = "tele_host_bt_peer_stats"
+    fn bt_disconnect_peer(host: u32, peer_id: [u8]) -> i32 = "tele_host_bt_disconnect_peer"
 }

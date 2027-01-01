@@ -28,6 +28,7 @@ typedef struct TeleMacHost {
     TeleDisplays *display;
     TeleViewers *viewer;
     id audio_sensor;
+    id bt;
     struct {
         id<TelePasteboard> pasteboard;
         id state;
@@ -94,6 +95,8 @@ NSImage *tele_mac_app_icon_image(CGFloat size);
 @end
 void tele_mac_ui_init(TeleMacHost *);
 void tele_mac_ui_shutdown(TeleMacHost *);
+void tele_mac_bt_init(TeleMacHost *);
+void tele_mac_bt_shutdown(TeleMacHost *);
 uint32_t tele_mac_audio_sensor_caps(TeleMacHost *);
 uint32_t tele_mac_display_caps(TeleMacHost *);
 uint32_t tele_mac_input_caps(TeleMacHost *);

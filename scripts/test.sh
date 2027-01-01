@@ -51,15 +51,15 @@ echo '==> [5/7] Running native host tests with ASan and UBSan'
   common=(-Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -o "$tmp/test_host")
   if [[ $host == linux-* ]]; then
     "${CC:-cc}" -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -pthread "${common[@]}" -Ilinux \
-      linux/tests/test_linux_host.c linux/{host,input,display,audio_sensor,share,ui}_linux.c \
+      linux/tests/test_linux_host.c linux/{host,input,display,audio_sensor,share,ui,bt_kvm,bt_dbus}_linux.c \
       -lm -lpthread -ldl
   else
     clang -fobjc-arc -DTELE_TEST_WITH_ONBOARDING "${common[@]}" -Imac \
-      mac/tests/test_mac_host.m mac/{host,input,display,viewer,audio_sensor,share,canvas,onboarding_views,onboarding,ui}_mac.m \
+      mac/tests/test_mac_host.m mac/{host,input,display,viewer,audio_sensor,share,canvas,onboarding_views,onboarding,ui,bt_kvm}_mac.m \
       -framework Foundation -framework AppKit -framework CoreGraphics -framework CoreFoundation \
       -framework CoreVideo -framework CoreMedia -framework ScreenCaptureKit -framework VideoToolbox \
       -framework Metal -framework QuartzCore -framework CoreAudio -framework AudioToolbox \
-      -framework IOKit -framework ApplicationServices -lm -lpthread
+      -framework IOKit -framework ApplicationServices -framework IOBluetooth -framework CoreBluetooth -lm -lpthread
   fi
   "$tmp/test_host"
 )

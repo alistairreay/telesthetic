@@ -726,6 +726,10 @@ int main(void) {
         share(host, h->share.pasteboard);
         ui(host, h);
         retryRead(host, h);
+        TeleHostBtLocalInfo bi; TeleHostBtPeerConfig bc = {.l2cap_psm = TELE_BT_KVM_PSM_DEFAULT, .enable_l2cap = 1, .enable_ble_gatt = 1};
+        TeleHostBtPeerStats bs; TeleHostBtFrame bf[2]; uint8_t pid[32] = {9}, addr[6] = {2,16,90,49,0,4}, fr[20] = {0xb2};
+        assert(!tele_host_bt_local_info(host, &bi) && !tele_host_bt_set_peer(host, pid, 32, &bc) && !tele_host_bt_request_pair(host, pid, 32, addr, 6, 30));
+        assert(tele_host_bt_send_frame(host, pid, 32, fr, 20) == 0 && tele_host_bt_poll_frame(host, bf, 2) == 0 && !tele_host_bt_peer_stats(host, pid, 32, &bs) && !tele_host_bt_disconnect_peer(host, pid, 32));
         clipboard = h->share.pasteboard;
         parsed = h->ui.parsed;
         inputState = h->input;

@@ -245,6 +245,14 @@ priv fn control_samples() -> Vec<ControlMsg> {
         transfer_id: std.u64.MAX,
         ok: true,
     })
+    v.push(ControlMsg.BtTransportInfo {
+        bt_addr: [0x80, 0xa9, 0x97, 0x33, 0x90, 0x60],
+        l2cap_psm: 0x1001,
+        ble_token: [1, 2, 3, 4, 5, 6, 7, 8],
+        session_key: sample_id().bytes,
+        caps: BT_CAP_L2CAP_CLIENT | BT_CAP_BLE_CENTRAL,
+        want_bt_pair: true,
+    })
     v
 }
 
@@ -295,7 +303,7 @@ test "all controls including every short frame and body" {
         assert control_error(buf) == .Some(ProtoError.TrailingBytes { count: 1 })
         kind += 1
     }
-    assert kind == 17
+    assert kind == 18
 }
 
 test "concatenated control stream" {
@@ -438,7 +446,7 @@ test "random bytes and valid framing with random bodies" (seed: u64) {
                 assert encode_datagram(decode_datagram(buf)?)? == buf
             }
             buf.put_u32_be(0, (buf.len() - 4).to_u32())
-            buf[4] = ((i - 1) % 16 + 1).to_u8()
+            buf[4] = ((i - 1) % 17 + 1).to_u8()
             if control_error(buf) is .None {
                 accepted += 1
                 assert encode_control(decode_control(buf)?)? == buf
