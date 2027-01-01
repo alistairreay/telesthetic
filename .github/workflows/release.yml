@@ -88,7 +88,7 @@ jobs:
           GCC_CROSS_DIR="$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")"
           cat <<EOF | sudo tee /usr/local/bin/armv7-plain-clang >/dev/null
           #!/usr/bin/env bash
-          exec clang --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
+          exec clang -Qunused-arguments --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
             -B${GCC_CROSS_DIR} \\
             -B/usr/arm-linux-gnueabihf/lib \\
             -B/usr/lib/arm-linux-gnueabihf \\
@@ -122,6 +122,7 @@ jobs:
           PKG_CONFIG_ALLOW_CROSS: "1"
           PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
           BLOOD_CC: /usr/local/bin/armv7-plain-clang
+          BLOOD_DB: /tmp/telesthetic-blood-armv7
         run: |
           ./scripts/build-iroh-bridge.sh linux-armv7-neon
           ./scripts/build.sh --release --arch linux-armv7-neon --no-bundle

@@ -62,7 +62,7 @@ jobs:
           GCC_CROSS_DIR="$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")"
           cat <<EOF | sudo tee /usr/local/bin/armv7-plain-clang >/dev/null
           #!/usr/bin/env bash
-          exec clang --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
+          exec clang -Qunused-arguments --target=armv7-unknown-linux-gnueabihf --gcc-toolchain=/usr \\
             -B${GCC_CROSS_DIR} \\
             -B/usr/arm-linux-gnueabihf/lib \\
             -B/usr/lib/arm-linux-gnueabihf \\
@@ -99,6 +99,7 @@ jobs:
       - name: Build & qemu-arm smoke test Linux armv7 NEON
         env:
           BLOOD_CC: /usr/local/bin/armv7-plain-clang
+          BLOOD_DB: /tmp/telesthetic-blood-armv7
         run: |
           ./scripts/build.sh --release --arch linux-armv7-neon --no-bundle
           arm-linux-gnueabihf-readelf -A .build/stage/telesthetic-linux-armv7-neon | grep -q 'NEONv1'
