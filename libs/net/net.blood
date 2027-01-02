@@ -101,6 +101,7 @@ pub enum NetEvent {
     StreamData { peer_id: tele_proto.PeerId, timestamp_us: u64, channel: StreamChannel, payload: Vec<u8> },
     PathChanged { peer_id: tele_proto.PeerId, timestamp_us: u64, path_mask: u32, rtt_us: u32, rssi_dbm: i32 },
     BleState { status: BleStatus, timestamp_us: u64, payload: Vec<u8> },
+    LanDatagram { peer_id: tele_proto.PeerId, timestamp_us: u64, payload: Vec<u8> },
 }
 
 priv fn translate(e: TeleIrohEvent, move payload: Vec<u8>) -> NetEvent fails { NetError } {
@@ -121,6 +122,7 @@ priv fn translate(e: TeleIrohEvent, move payload: Vec<u8>) -> NetEvent fails { N
     if e.kind == TELE_EV_BLE_STATE {
         return .BleState { status: ble_state(e.channel.to_i32())?, timestamp_us, payload }
     }
+    if e.kind == TELE_EV_LAN_DATAGRAM { return .LanDatagram { peer_id, timestamp_us, payload } }
     fail NetError.UnexpectedEvent
 }
 
@@ -231,6 +233,21 @@ pub fn IrohEndpoint.peer_stats(ep: IrohEndpoint, id: tele_proto.PeerId) -> PeerS
 
 pub fn IrohEndpoint.ble_status(ep: IrohEndpoint) -> BleStatus needs { IrohFfi } fails { NetError } {
     ble_state(IrohFfi.ble_status(ep.handle))?
+}
+
+pub fn IrohEndpoint.lan_port(ep: IrohEndpoint) -> u16 needs { IrohFfi } {
+    let rc = IrohFfi.lan_port(ep.handle)
+    if rc > 0 && rc <= 65535 { rc.to_u16() } else { 0 }
+}
+
+pub fn IrohEndpoint.lan_configure_peer(ep: IrohEndpoint, id: tele_proto.PeerId, remote_port: u16) -> bool needs { IrohFfi } fails { NetError } {
+    let rc = IrohFfi.lan_configure_peer(ep.handle, id.bytes, remote_port)
+    checked(rc)?
+    rc != 0
+}
+
+pub fn IrohEndpoint.lan_send(ep: IrohEndpoint, id: tele_proto.PeerId, data: [u8]) needs { IrohFfi } fails { NetError } {
+    checked(IrohFfi.lan_send(ep.handle, id.bytes, data))?
 }
 
 priv fn close_handle(mut ep: IrohEndpoint) -> i32 needs { IrohFfi } {

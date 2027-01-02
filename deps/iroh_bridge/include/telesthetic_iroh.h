@@ -55,6 +55,7 @@ extern "C" {
 #define TELE_EV_STREAM_DATA       5u
 #define TELE_EV_PATH_CHANGED      6u
 #define TELE_EV_BLE_STATE         7u
+#define TELE_EV_LAN_DATAGRAM      8u
 
 typedef struct TeleIrohConfig {
     /* Optional 32-byte Ed25519 secret key; if has_secret_key == 0, generates one. */
@@ -177,6 +178,27 @@ int32_t tele_iroh_peer_stats(
 
 /* Query current BLE adapter state (0=off/unavailable, 1=ready/scanning+advertising, 2=error). */
 int32_t tele_iroh_ble_status(uint32_t handle);
+
+/* Direct LAN UDP fast-lane port (1..65535, or 0 if unavailable). */
+int32_t tele_iroh_lan_port(uint32_t handle);
+
+/* Bind a peer's direct LAN fast-lane UDP port using the authenticated Iroh peer's LAN IPv4.
+ * Returns 1 if direct LAN UDP is armed, 0 if peer is WAN/relay or disabled, <0 on error. */
+int32_t tele_iroh_lan_configure_peer(
+    uint32_t handle,
+    const uint8_t *peer_id,
+    size_t peer_id_len,
+    uint16_t remote_port
+);
+
+/* Send a 36-byte authenticated/encrypted LAN KVM UDP frame directly to a peer on the same LAN. */
+int32_t tele_iroh_lan_send(
+    uint32_t handle,
+    const uint8_t *peer_id,
+    size_t peer_id_len,
+    const uint8_t *data,
+    size_t data_len
+);
 
 /* Get last human-readable error message for diagnostics. Returns bytes written. */
 int32_t tele_iroh_last_error(uint32_t handle, uint8_t *out_buf, size_t out_cap);

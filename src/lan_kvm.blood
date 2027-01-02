@@ -1,0 +1,305 @@
+namespace tele_core
+
+pub const LAN_PING_PROBE_US: u64 = 500000
+pub const LAN_PING_ACTIVE_US: u64 = 3000000
+pub const LAN_PING_IDLE_US: u64 = 5000000
+pub const LAN_STALE_US: u64 = 15000000
+pub const LAN_REARM_RETRY_US: u64 = 3000000
+pub const LAN_TS_RESET_US: u64 = 60000000
+
+pub struct LanPeerState {
+    pub id: tele_proto.PeerId
+    pub remote_port: u16 = 0
+    pub remote_caps: u8 = 0
+    pub keys: tele_proto.LanSessionKeys = tele_proto.LanSessionKeys {}
+    pub has_keys: bool = false
+    pub armed: bool = false
+    pub verified: bool = false
+    pub lan_rtt_us: u32 = 0
+    pub last_ping_us: u64 = 0
+    pub last_ping_nonce: u32 = 0
+    pub last_rx_us: u64 = 0
+    pub last_cfg_us: u64 = 0
+    pub tx_auth: u32 = 0
+    pub tx_aead: u32 = 0
+    pub rx_wins: u32 = 0
+    pub last_rx_tx_lo: u32 = 0
+    pub last_rx_tx_full: u64 = 0
+    pub has_rx_tx_clock: bool = false
+}
+
+pub struct LanKvmState {
+    pub local_port: u16 = 0
+    pub local_key_share: [u8; 32] = [0; 32]
+    pub has_local_key: bool = false
+    pub peers: Vec<LanPeerState> = []
+}
+
+pub fn LanKvmState.new() -> LanKvmState { LanKvmState {} }
+
+priv fn LanKvmState.peer_index(l: LanKvmState, id: tele_proto.PeerId) -> Option<u64> {
+    for i in 0..l.peers.len() {
+        if l.peers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn LanKvmState.ensure_peer(mut l: LanKvmState, id: tele_proto.PeerId) -> u64 {
+    if l.peer_index(id) is .Some(i) { return i }
+    l.peers.push(LanPeerState { id })
+    l.peers.len() - 1
+}
+
+priv fn lan_peer_supports(caps: u8, cipher: tele_proto.LanCipher) -> bool {
+    match cipher {
+        .AuthSipHash => (caps & tele_proto.LAN_CAP_AUTH_SIPHASH) != 0,
+        .AeadChaCha20 => (caps & tele_proto.LAN_CAP_AEAD_CHACHA20) != 0,
+    }
+}
+
+pub fn Coordinator.init_lan_local(mut c: Coordinator, port: u16, key_share: [u8; 32]) {
+    c.lan.local_port = port
+    c.lan.local_key_share = key_share
+    c.lan.has_local_key = true
+}
+
+pub fn Coordinator.init_lan_from_endpoint(mut c: Coordinator, ep: tele_net.IrohEndpoint)
+    needs { std.sys.Random, tele_net.IrohFfi } {
+    let port = ep.lan_port()
+    let share: [u8; 32] = c.local_id.bytes
+    if (try std.sys.Random.bytes(32)) is .Ok(raw) {
+        for i in 0..32 { share[i] = raw[i] }
+    }
+    c.init_lan_local(port, share)
+}
+
+pub fn Coordinator.send_lan_info(mut c: Coordinator, id: tele_proto.PeerId) {
+    if !c.trust.is_trusted(id) || c.lan.local_port == 0 { return }
+    let share = if c.lan.has_local_key { c.lan.local_key_share } else { c.local_id.bytes }
+    c.control(id, .LanTransportInfo {
+        udp_port: c.lan.local_port,
+        key_share: share,
+        caps: tele_proto.LAN_CAPS_ALL,
+    })
+}
+
+pub fn Coordinator.on_lan_transport_info(mut c: Coordinator, id: tele_proto.PeerId,
+    udp_port: u16, remote_share: [u8; 32], caps: u8, now: u64) {
+    if !c.trust.is_trusted(id) { return }
+    let i = c.lan.ensure_peer(id)
+    if udp_port == 0 || caps == 0 {
+        c.lan.peers[i].remote_port = 0
+        c.lan.peers[i].remote_caps = 0
+        c.lan.peers[i].has_keys = false
+        c.lan.peers[i].armed = false
+        c.lan.peers[i].verified = false
+        c.net_ops.push(.ConfigureLanPeer { id, remote_port: 0 })
+        c.dirty = true
+        return
+    }
+    let local_share = if c.lan.has_local_key { c.lan.local_key_share } else { c.local_id.bytes }
+    let keys = tele_proto.derive_lan_session_keys(c.local_id, id, local_share, remote_share)
+    c.lan.peers[i].remote_port = udp_port
+    c.lan.peers[i].remote_caps = caps
+    c.lan.peers[i].keys = keys
+    c.lan.peers[i].has_keys = true
+    c.lan.peers[i].verified = false
+    c.lan.peers[i].last_ping_us = 0
+    c.lan.peers[i].last_cfg_us = now
+    c.lan.peers[i].has_rx_tx_clock = false
+    c.net_ops.push(.ConfigureLanPeer { id, remote_port: udp_port })
+    c.dirty = true
+}
+
+priv fn Coordinator.send_lan_ping(mut c: Coordinator, idx: u64, now: u64) {
+    if !c.lan.peers[idx].has_keys || !c.lan.peers[idx].armed { return }
+    let id = c.lan.peers[idx].id
+    let nonce = (now & 0xffffffffu64).to_u32()
+    c.lan.peers[idx].last_ping_us = now
+    c.lan.peers[idx].last_ping_nonce = nonce
+    let frame = tele_proto.LanKvmFrame { seq: 0, cipher: .AuthSipHash, payload: .LanPing { tx_us_lo: nonce } }
+    let wire = tele_proto.encode_lan_kvm(frame, c.local_id, c.lan.peers[idx].keys)
+    c.net_ops.push(.LanDatagram { id, frame: wire })
+}
+
+pub fn Coordinator.set_lan_armed(mut c: Coordinator, id: tele_proto.PeerId, armed: bool, now: u64) {
+    let .Some(i) = c.lan.peer_index(id) else { return }
+    let prev_active = c.lan.peers[i].armed && c.lan.peers[i].verified
+    c.lan.peers[i].armed = armed
+    if !armed {
+        c.lan.peers[i].verified = false
+        c.lan.peers[i].last_ping_us = 0
+    } else if !c.lan.peers[i].verified {
+        c.send_lan_ping(i, now)
+    }
+    let next_active = c.lan.peers[i].armed && c.lan.peers[i].verified
+    if prev_active != next_active { c.dirty = true }
+}
+
+pub fn Coordinator.on_lan_path_changed(mut c: Coordinator, id: tele_proto.PeerId, now: u64) {
+    let .Some(i) = c.lan.peer_index(id) else { return }
+    if !c.lan.peers[i].has_keys || c.lan.peers[i].remote_port == 0 { return }
+    c.lan.peers[i].last_cfg_us = now
+    c.net_ops.push(.ConfigureLanPeer { id, remote_port: c.lan.peers[i].remote_port })
+}
+
+pub fn Coordinator.on_lan_disconnect_peer(mut c: Coordinator, id: tele_proto.PeerId) {
+    if c.lan.peer_index(id) is .Some(i) {
+        let was_armed = c.lan.peers[i].armed
+        c.lan.peers[i].armed = false
+        c.lan.peers[i].verified = false
+        c.lan.peers[i].last_ping_us = 0
+        c.lan.peers[i].last_rx_us = 0
+        c.lan.peers[i].has_rx_tx_clock = false
+        if was_armed { c.net_ops.push(.ConfigureLanPeer { id, remote_port: 0 }) }
+    }
+}
+
+pub fn Coordinator.revoke_lan_peer(mut c: Coordinator, id: tele_proto.PeerId) {
+    let had = c.lan.peer_index(id).is_some()
+    c.lan.peers.retain(|p| p.id != id)
+    if had { c.net_ops.push(.ConfigureLanPeer { id, remote_port: 0 }) }
+}
+
+pub fn Coordinator.lan_fast_active(c: Coordinator, id: tele_proto.PeerId) -> bool {
+    let .Some(i) = c.lan.peer_index(id) else { return false }
+    c.lan.peers[i].has_keys && c.lan.peers[i].armed && c.lan.peers[i].verified
+}
+
+/// Fit-for-purpose LAN UDP fast-lane dispatch:
+/// - Same-LAN verified peers bypass QUIC/Tokio for KVM datagrams:
+///   * PointerMotion / PointerAbs / Scroll / TrackpadGesture -> AuthSipHash (64-bit SipHash-2-4 MAC)
+///   * Key / MouseButton -> AeadChaCha20 (RFC 8439 ChaCha20 + 64-bit SipHash-2-4 EtM)
+/// - WAN, relay, unverified peers, and non-KVM payloads stay on Iroh QUIC TLS 1.3.
+pub fn Coordinator.try_send_lan_fast(mut c: Coordinator, id: tele_proto.PeerId,
+    packet: tele_proto.Datagram, duplicate: bool) -> bool {
+    let .Some(i) = c.lan.peer_index(id) else { return false }
+    if !c.lan.peers[i].has_keys || !c.lan.peers[i].armed || !c.lan.peers[i].verified { return false }
+    let .Some(frame) = tele_proto.lan_kvm_from_datagram(packet) else { return false }
+    if !lan_peer_supports(c.lan.peers[i].remote_caps, frame.cipher) { return false }
+    let wire = tele_proto.encode_lan_kvm(frame, c.local_id, c.lan.peers[i].keys)
+    c.net_ops.push(.LanDatagram { id, frame: wire })
+    if duplicate { c.net_ops.push(.LanDatagram { id, frame: wire }) }
+    if frame.cipher == .AeadChaCha20 { c.lan.peers[i].tx_aead += 1 }
+    else { c.lan.peers[i].tx_auth += 1 }
+    true
+}
+
+@overflow(wrap)
+priv fn reconstruct_lan_ts(mut p: LanPeerState, tx_lo: u32, now: u64) -> u64 {
+    if !p.has_rx_tx_clock || (p.last_rx_us != 0 && now.saturating_sub(p.last_rx_us) > LAN_TS_RESET_US) {
+        p.has_rx_tx_clock = true
+        p.last_rx_tx_lo = tx_lo
+        p.last_rx_tx_full = now
+        return now
+    }
+    let delta = (tx_lo - p.last_rx_tx_lo).cast_signed()
+    let next = if delta >= 0 {
+        p.last_rx_tx_full + delta.to_u64()
+    } else {
+        p.last_rx_tx_full.saturating_sub((0i64 - delta.to_i64()).to_u64())
+    }
+    p.last_rx_tx_lo = tx_lo
+    p.last_rx_tx_full = next
+    next
+}
+
+@overflow(wrap)
+priv fn update_lan_rtt(mut p: LanPeerState, echo_lo: u32, now: u64) -> bool {
+    let now_lo = (now & 0xffffffffu64).to_u32()
+    let rtt = now_lo - echo_lo
+    if rtt > 2000000 { return false }
+    let sample = if rtt == 0 { 1u32 } else { rtt }
+    p.lan_rtt_us = if p.lan_rtt_us == 0 { sample } else { (p.lan_rtt_us * 7 + sample) / 8 }
+    true
+}
+
+pub fn Coordinator.on_lan_frame(mut c: Coordinator, id: tele_proto.PeerId, raw: [u8], now: u64) {
+    if !c.trust.is_trusted(id) { return }
+    let .Some(idx) = c.lan.peer_index(id) else { return }
+    if !c.lan.peers[idx].has_keys || !c.lan.peers[idx].armed { return }
+    let .Ok(decoded) = try tele_proto.decode_lan_kvm(raw, c.lan.peers[idx].keys) else { return }
+    c.lan.peers[idx].last_rx_us = now
+    match decoded.payload {
+        .LanPing { tx_us_lo } => {
+            let pong = tele_proto.LanKvmFrame { seq: 0, cipher: .AuthSipHash, payload: .LanPong { echo_us_lo: tx_us_lo } }
+            let wire = tele_proto.encode_lan_kvm(pong, c.local_id, c.lan.peers[idx].keys)
+            c.net_ops.push(.LanDatagram { id, frame: wire })
+            if !c.lan.peers[idx].verified && now.saturating_sub(c.lan.peers[idx].last_ping_us) >= 100000 {
+                c.send_lan_ping(idx, now)
+            }
+            return
+        },
+        .LanPong { echo_us_lo } => {
+            if echo_us_lo == c.lan.peers[idx].last_ping_nonce && update_lan_rtt(mut c.lan.peers[idx], echo_us_lo, now) {
+                if !c.lan.peers[idx].verified {
+                    c.lan.peers[idx].verified = true
+                    c.dirty = true
+                }
+                if c.owner == (KvmOwner.RemoteControlling { peer_id: id }) { c.remote_seen_us = now }
+            }
+            return
+        },
+        _ => {},
+    }
+    let ts = if decoded.payload.tx_us_lo() is .Some(lo) {
+        reconstruct_lan_ts(mut c.lan.peers[idx], lo, now)
+    } else { now }
+    let .Some(pkt) = tele_proto.datagram_from_lan_kvm(decoded, ts) else { return }
+    if c.on_kvm_datagram(id, pkt, now, false) {
+        c.lan.peers[idx].rx_wins += 1
+    }
+}
+
+pub fn Coordinator.tick_lan(mut c: Coordinator, now: u64) {
+    for i in 0..c.lan.peers.len() {
+        if !c.lan.peers[i].has_keys || c.lan.peers[i].remote_port == 0 { continue }
+        let pid = c.lan.peers[i].id
+        if !c.lan.peers[i].armed {
+            let online = if tele_layout.get_peer(c.layout, pid.to_hex()) is .Some(n) { n.online } else { false }
+            if online && (c.lan.peers[i].last_cfg_us == 0 || now.saturating_sub(c.lan.peers[i].last_cfg_us) >= LAN_REARM_RETRY_US) {
+                c.lan.peers[i].last_cfg_us = now
+                c.net_ops.push(.ConfigureLanPeer { id: pid, remote_port: c.lan.peers[i].remote_port })
+            }
+            continue
+        }
+        if c.lan.peers[i].verified && c.lan.peers[i].last_rx_us != 0 &&
+            now.saturating_sub(c.lan.peers[i].last_rx_us) >= LAN_STALE_US {
+            c.lan.peers[i].verified = false
+            c.dirty = true
+        }
+        let interval = if !c.lan.peers[i].verified { LAN_PING_PROBE_US }
+            else if c.owner == .Local { LAN_PING_IDLE_US }
+            else { LAN_PING_ACTIVE_US }
+        if c.lan.peers[i].last_ping_us == 0 || now.saturating_sub(c.lan.peers[i].last_ping_us) >= interval {
+            c.send_lan_ping(i, now)
+        }
+    }
+}
+
+pub fn Coordinator.write_peer_lan_json(c: Coordinator, mut w: std.json.Writer, id: tele_proto.PeerId) {
+    if c.lan.peer_index(id) is .Some(i) {
+        let active = c.lan.peers[i].has_keys && c.lan.peers[i].armed && c.lan.peers[i].verified
+        w.field("lan_fast_active", active)
+        w.field("lan_motion_cipher", if active { tele_proto.lan_cipher_name(.AuthSipHash) } else { "iroh-quic-tls13" })
+        w.field("lan_input_cipher", if active { tele_proto.lan_cipher_name(.AeadChaCha20) } else { "iroh-quic-tls13" })
+        w.field("lan_rtt_us", c.lan.peers[i].lan_rtt_us)
+        w.field("lan_rx_wins", c.lan.peers[i].rx_wins)
+        w.field("lan_tx_auth", c.lan.peers[i].tx_auth)
+        w.field("lan_tx_aead", c.lan.peers[i].tx_aead)
+    } else {
+        w.field("lan_fast_active", false)
+        w.field("lan_motion_cipher", "iroh-quic-tls13")
+        w.field("lan_input_cipher", "iroh-quic-tls13")
+        w.field("lan_rtt_us", 0u32)
+        w.field("lan_rx_wins", 0u32)
+        w.field("lan_tx_auth", 0u32)
+        w.field("lan_tx_aead", 0u32)
+    }
+}
+
+pub fn LiveDaemon.configure_lan_peer(mut d: LiveDaemon, id: tele_proto.PeerId, remote_port: u16)
+    needs { std.sys.Clock, tele_net.IrohFfi } {
+    let armed = (try d.endpoint.lan_configure_peer(id, remote_port)).ok() ?? false
+    d.coord.set_lan_armed(id, armed, std.sys.Clock.now() / 1000)
+}

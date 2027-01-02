@@ -1,0 +1,79 @@
+namespace tele_proto
+
+test "RFC 8439 Section 2.3.2 ChaCha20 block test vector" {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ]
+    let nonce: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let block = chacha20_block(key, 1, nonce)
+    let expected: [u8; 64] = [
+        0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4,
+        0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22, 0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e,
+        0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa, 0x09, 0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2,
+        0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+    ]
+    for i in 0u64..64 { assert block[i] == expected[i] }
+}
+
+test "fit-for-purpose LAN cipher policy, roundtrip, tamper and downgrade rejection" {
+    let a = PeerId.from_bytes([1; 32])
+    let b = PeerId.from_bytes([2; 32])
+    let sa = [0xAAu8; 32]
+    let sb = [0x55u8; 32]
+    let ka = derive_lan_session_keys(a, b, sa, sb)
+    let kb = derive_lan_session_keys(b, a, sb, sa)
+    assert ka == kb
+
+    // Policy: motion/scroll/gesture -> AuthSipHash; key/button -> AeadChaCha20; heartbeat -> None (QUIC).
+    let ptr = Datagram.new(10, 123456, .PointerAbs { x: 512, y: 384, display_id: 2 })
+    let key = Datagram.new(11, 123500, .Key { scancode: 30, pressed: true, modifiers: 0x00020000 })
+    let btn = Datagram.new(12, 123600, .MouseButton { button: 0, pressed: true })
+    let hb = Datagram.new(13, 123700, .Heartbeat { tx_us: 1, echo_us: 0, ble_rssi_dbm: -50, path_mask: 1 })
+    assert select_lan_cipher(ptr.payload) == .Some(.AuthSipHash)
+    assert select_lan_cipher(key.payload) == .Some(.AeadChaCha20)
+    assert select_lan_cipher(btn.payload) == .Some(.AeadChaCha20)
+    assert select_lan_cipher(hb.payload).is_none()
+
+    // Roundtrip PointerAbs (AuthSipHash) & Key (AeadChaCha20 encrypted body).
+    let .Some(pf) = lan_kvm_from_datagram(ptr) else { assert false; return }
+    assert pf.cipher == .AuthSipHash
+    let praw = encode_lan_kvm(pf, a, ka)
+    let pdec = decode_lan_kvm(praw, kb)?
+    assert pdec == pf
+
+    let .Some(kf) = lan_kvm_from_datagram(key) else { assert false; return }
+    assert kf.cipher == .AeadChaCha20
+    let kraw = encode_lan_kvm(kf, a, ka)
+    // Ciphertext body must not contain raw scancode 30 in plaintext!
+    assert !(kraw[16] == 0 && kraw[17] == 0 && kraw[18] == 0 && kraw[19] == 30)
+    let kdec = decode_lan_kvm(kraw, kb)?
+    assert kdec == kf
+
+    let .Some(bf) = lan_kvm_from_datagram(btn) else { assert false; return }
+    assert bf.cipher == .AeadChaCha20
+    let braw = encode_lan_kvm(bf, a, ka)
+    let bdec = decode_lan_kvm(braw, kb)?
+    assert bdec == bf
+
+    // 1-bit tamper in ciphertext or MAC must be rejected.
+    let bad = kraw
+    bad[20] ^= 1
+    assert (try decode_lan_kvm(bad, kb)).is_err()
+    let bad_mac = kraw
+    bad_mac[35] ^= 1
+    assert (try decode_lan_kvm(bad_mac, kb)).is_err()
+
+    // Downgrade attack: forging a plaintext AuthSipHash Key frame (even with valid MAC) MUST be rejected!
+    let downgraded = LanKvmFrame { seq: 99, cipher: .AuthSipHash, payload: kf.payload }
+    let draw = encode_lan_kvm(downgraded, a, ka)
+    assert (try decode_lan_kvm(draw, kb)).is_err()
+
+    // ControlMsg LanTransportInfo roundtrip.
+    let ctrl = ControlMsg.LanTransportInfo { udp_port: 49152, key_share: sa, caps: LAN_CAPS_ALL }
+    assert decode_control(encode_control(ctrl)?)? == ctrl
+}

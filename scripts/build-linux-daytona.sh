@@ -203,7 +203,7 @@ if ((iroh)); then (
   cargo_cmd=(cargo)
   if command -v cargo-gc >/dev/null; then cargo_cmd+=(gc); fi
   sed -nE 's/^[a-z0-9_]+ (tele_iroh_[a-z_]+)\(.*/\1/p' include/telesthetic_iroh.h | sort -u > "$tmp/expected"
-  [[ $(wc -l < "$tmp/expected") -eq 14 ]]
+  [[ $(wc -l < "$tmp/expected") -eq 17 ]]
   if ((x86)); then
     if ((tests)); then "${cargo_cmd[@]}" test --locked; fi
     build_bridge x86_64-unknown-linux-gnu linux-x86_64 nm
