@@ -77,6 +77,7 @@ pub fn LiveDaemon.start(config: AppConfig) -> LiveDaemon
     coord.serial = std.bytes.load_u32_le(bytes, 8) & 2147483647
     coord.host_caps = host.capabilities()
     coord.init_bt_from_host(host)
+    coord.init_lan_from_endpoint(endpoint)
     for n in mut coord.layout.peers {
         if n.peer_key == keys.public_key.to_hex() {
             n.name = config.device_name.clone()
@@ -239,7 +240,7 @@ priv fn LiveDaemon.pair_ticket(mut d: LiveDaemon, ticket: str) -> Result<tele_pr
 }
 
 priv fn LiveDaemon.dispatch(mut d: LiveDaemon, op: NetOp)
-    needs { std.sys.Random, tele_net.IrohFfi } fails { tele_net.NetError, tele_proto.ProtoError } {
+    needs { std.sys.Clock, std.sys.Random, tele_net.IrohFfi } fails { tele_net.NetError, tele_proto.ProtoError } {
     match op {
         .ConnectTicket(ticket) => { let _ = d.pair_ticket(ticket) },
         .Connect(id) => d.endpoint.connect_peer(id)?,
@@ -247,6 +248,8 @@ priv fn LiveDaemon.dispatch(mut d: LiveDaemon, op: NetOp)
         .Authorize { id, enabled } => d.endpoint.set_peer_authorized(id, enabled)?,
         .Control { id, channel, msg } => d.endpoint.send_control_on(id, channel, msg)?,
         .Datagram { id, packet, duplicate } => d.endpoint.send_proto_datagram(id, packet, duplicate)?,
+        .ConfigureLanPeer { id, remote_port } => d.configure_lan_peer(id, remote_port),
+        .LanDatagram { id, frame } => d.endpoint.lan_send(id, frame)?,
     }
 }
 
@@ -267,13 +270,15 @@ pub fn Coordinator.on_net_event(mut c: Coordinator, event: tele_net.NetEvent, no
                 let _ = tele_layout.set_peer_online(mut c.layout, peer_id.to_hex(), true)
                 c.announce(peer_id)
                 c.send_bt_info(peer_id, false)
+                c.send_lan_info(peer_id)
                 c.capture()
                 c.schedule_locate(peer_id, now, false)
             }
         },
         .PeerDisconnected { peer_id, .. } => c.disconnect(peer_id, now),
         .BleState { status, .. } => c.ble_status = status,
-        .PathChanged { peer_id, rssi_dbm, .. } => c.on_ble(peer_id, rssi_dbm, now),
+        .PathChanged { peer_id, rssi_dbm, .. } => { c.on_ble(peer_id, rssi_dbm, now); c.on_lan_path_changed(peer_id, now) },
+        .LanDatagram { peer_id, payload, .. } => { c.on_lan_frame(peer_id, payload, now); return },
         .Datagram { peer_id, payload, .. } => {
             if (try tele_proto.decode_datagram(payload)) is .Ok(packet) { c.on_datagram(peer_id, packet, now) }
             return
@@ -358,7 +363,7 @@ priv fn LiveDaemon.flush_host(mut d: LiveDaemon) needs { tele_host.HostFfi } {
 }
 
 priv fn LiveDaemon.flush(mut d: LiveDaemon)
-    needs { std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
     d.flush_host()
     let saves = std.mem.replace(mut d.coord.fs_ops, [])
     for op in saves {
@@ -561,7 +566,7 @@ priv fn LiveDaemon.drain_net(mut d: LiveDaemon, first_timeout_ms: u32)
             if (try std.sys.Random.bytes(8)) is .Ok(bytes) { d.coord.nonce = std.bytes.load_u64_le(bytes, 0) }
         }
         let ts = std.sys.Clock.now() / 1000
-        if event is .Datagram { .. } { d.last_motion = ts }
+        if event is .Datagram { .. } || event is .LanDatagram { .. } { d.last_motion = ts }
         d.coord.on_net_event(event, ts)
     }
 }

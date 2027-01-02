@@ -1,4 +1,5 @@
 mod ffi;
+mod lan_fast;
 mod peer;
 mod qos;
 mod runtime;
@@ -86,6 +87,74 @@ mod tests {
             assert!(events.poll(0).is_some());
         }
         assert!(events.poll(1).is_none());
+    }
+
+    #[test]
+    fn lan_fast_enforces_lan_only_and_delivers_loopback() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+        let ev_a = std::sync::Arc::new(runtime::Events::new());
+        let ev_b = std::sync::Arc::new(runtime::Events::new());
+        let a = lan_fast::LanFast::start(ev_a.clone()).unwrap();
+        let b = lan_fast::LanFast::start(ev_b.clone()).unwrap();
+        assert!(a.port() != 0 && b.port() != 0);
+        let id_a = [0x11u8; 32];
+        let id_b = [0x22u8; 32];
+        // Public WAN IPv4 MUST be rejected by LAN fast-lane!
+        assert!(!a.configure_peer(
+            id_b,
+            Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 0))),
+            b.port()
+        ));
+        // IPv4 loopback succeeds on dual-stack socket!
+        let lo4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        assert!(a.configure_peer(id_b, Some(lo4), b.port()));
+        assert!(b.configure_peer(id_a, Some(lo4), a.port()));
+        let mut frame = [0u8; lan_fast::LAN_KVM_FRAME_LEN];
+        frame[0] = 0x21;
+        frame[4..12].copy_from_slice(&id_a[..8]);
+        frame[20] = 0xAB;
+        a.send(&id_b, &frame).unwrap();
+        let (ev, payload) = ev_b.poll(500).expect("lan v4 frame delivered");
+        assert_eq!(ev.kind, TELE_EV_LAN_DATAGRAM);
+        assert_eq!(ev.peer_id, id_a);
+        assert_eq!(payload.as_ref(), &frame);
+
+        // IPv6 loopback succeeds on the exact same dual-stack socket!
+        let lo6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0));
+        assert!(a.configure_peer(id_b, Some(lo6), b.port()));
+        assert!(b.configure_peer(id_a, Some(lo6), a.port()));
+        frame[20] = 0xCD;
+        a.send(&id_b, &frame).unwrap();
+        let (ev6, payload6) = ev_b.poll(500).expect("lan v6 frame delivered");
+        assert_eq!(ev6.kind, TELE_EV_LAN_DATAGRAM);
+        assert_eq!(ev6.peer_id, id_a);
+        assert_eq!(payload6.as_ref(), &frame);
+
+        // Same-LAN /64 IPv6 source check allows privacy address rotation and rejects other /64s.
+        assert!(lan_fast::is_same_lan_src(
+            "2a0d:3344:1f9:cd00:4532:86be:c278:17d5".parse().unwrap(),
+            "2a0d:3344:1f9:cd00:1ca6:32b2:e6fa:b343".parse().unwrap(),
+        ));
+        assert!(!lan_fast::is_same_lan_src(
+            "2606:4700:4700::1111".parse().unwrap(),
+            "2a0d:3344:1f9:cd00:1ca6:32b2:e6fa:b343".parse().unwrap(),
+        ));
+
+        // Unknown peer tag is silently dropped.
+        let mut spoof = frame;
+        spoof[4] ^= 0xFF;
+        a.send(&id_b, &spoof).unwrap();
+        assert!(ev_b.poll(50).is_none());
+
+        // Regression guard: tx is non-blocking and separate from blocking rx (verified via fcntl in start()).
+        #[cfg(unix)]
+        {
+            assert!(a.tx_is_nonblocking());
+            assert!(b.tx_is_nonblocking());
+        }
+
+        a.stop();
+        b.stop();
     }
 
     #[test]

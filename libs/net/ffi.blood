@@ -27,6 +27,7 @@ pub const TELE_EV_DATAGRAM: u32 = 4
 pub const TELE_EV_STREAM_DATA: u32 = 5
 pub const TELE_EV_PATH_CHANGED: u32 = 6
 pub const TELE_EV_BLE_STATE: u32 = 7
+pub const TELE_EV_LAN_DATAGRAM: u32 = 8
 
 pub const TELE_BLE_OFF: i32 = 0
 pub const TELE_BLE_READY: i32 = 1
@@ -151,5 +152,8 @@ pub shareable extern service IrohFfi {
     fn poll_event(handle: u32, timeout_ms: u32, mut out_event: TeleIrohEvent, mut out_payload: [u8]) -> i32 = "tele_iroh_poll_event"
     fn peer_stats(handle: u32, peer_id: [u8], mut out_stats: TeleIrohPeerStats) -> i32 = "tele_iroh_peer_stats"
     fn ble_status(handle: u32) -> i32 = "tele_iroh_ble_status"
+    fn lan_port(handle: u32) -> i32 = "tele_iroh_lan_port"
+    fn lan_configure_peer(handle: u32, peer_id: [u8], remote_port: u16) -> i32 = "tele_iroh_lan_configure_peer"
+    fn lan_send(handle: u32, peer_id: [u8], data: [u8]) -> i32 = "tele_iroh_lan_send"
     fn last_error(handle: u32, mut out_buf: [u8]) -> i32 = "tele_iroh_last_error"
 }

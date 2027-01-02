@@ -11,7 +11,7 @@ use iroh::{
 use iroh_ble_transport::BlePeerPhase;
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -355,8 +355,46 @@ impl Peer {
             .is_some_and(|peer| Arc::ptr_eq(peer, &self))
         {
             peers.active.remove(&self.id);
+            if let Some(lan) = &self.state.lan {
+                lan.remove_peer(&self.id);
+            }
             self.event(TELE_EV_PEER_DISCONNECTED, 0, Bytes::new());
         }
+    }
+
+    pub fn direct_lan_addr(&self) -> Option<SocketAddr> {
+        let local_ips: Vec<IpAddr> = self
+            .state
+            .endpoint
+            .addr()
+            .ip_addrs()
+            .map(|a| a.ip())
+            .collect();
+        let mut fallback: Option<SocketAddr> = None;
+        for path in self.conn.paths().iter() {
+            if !path.is_ip() {
+                continue;
+            }
+            if let TransportAddr::Ip(sock) = path.remote_addr() {
+                let canon = sock.ip().to_canonical();
+                if nearby(canon, &local_ips) {
+                    let normalized = match (sock, canon) {
+                        (SocketAddr::V6(v6), IpAddr::V6(ip6)) => {
+                            SocketAddr::V6(SocketAddrV6::new(ip6, 0, 0, v6.scope_id()))
+                        }
+                        (_, IpAddr::V4(ip4)) => SocketAddr::V4(SocketAddrV4::new(ip4, 0)),
+                        (_, IpAddr::V6(ip6)) => SocketAddr::V6(SocketAddrV6::new(ip6, 0, 0, 0)),
+                    };
+                    if path.is_selected() {
+                        return Some(normalized);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(normalized);
+                    }
+                }
+            }
+        }
+        fallback
     }
 
     pub fn stats(&self) -> TeleIrohPeerStats {

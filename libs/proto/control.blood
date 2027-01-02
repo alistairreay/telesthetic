@@ -114,6 +114,7 @@ pub enum ControlMsg {
     FileDragChunk { transfer_id: u64, file_idx: u32, offset: u64, data: Vec<u8> },
     FileDragComplete { transfer_id: u64, ok: bool },
     BtTransportInfo { bt_addr: [u8; 6], l2cap_psm: u16, ble_token: [u8; 8], session_key: [u8; 32], caps: u8, want_bt_pair: bool },
+    LanTransportInfo { udp_port: u16, key_share: [u8; 32], caps: u8 },
 }
 
 pub fn ControlMsg.kind(msg: ControlMsg) -> u8 {
@@ -135,6 +136,7 @@ pub fn ControlMsg.kind(msg: ControlMsg) -> u8 {
         .FileDragChunk { .. } => CONTROL_FILE_DRAG_CHUNK,
         .FileDragComplete { .. } => CONTROL_FILE_DRAG_COMPLETE,
         .BtTransportInfo { .. } => CONTROL_BT_TRANSPORT_INFO,
+        .LanTransportInfo { .. } => CONTROL_LAN_TRANSPORT_INFO,
     }
 }
 
@@ -245,6 +247,11 @@ pub fn encode_control_into(msg: ControlMsg, mut out: Vec<u8>) fails { ProtoError
             out.push_bytes(session_key)
             out.push(caps)
             push_bool(mut out, want_bt_pair)
+        },
+        .LanTransportInfo { udp_port, key_share, caps } => {
+            out.push_u16_be(udp_port)
+            out.push_bytes(key_share)
+            out.push(caps)
         },
     }
     let len = out.len() - start - 4
@@ -381,6 +388,12 @@ pub fn try_decode_control_prefix(buf: [u8]) -> Option<(ControlMsg, u64)> fails {
             let caps = read_u8(mut r)?
             let want_bt_pair = read_bool(mut r)?
             .BtTransportInfo { bt_addr, l2cap_psm, ble_token, session_key, caps, want_bt_pair }
+        },
+        CONTROL_LAN_TRANSPORT_INFO => {
+            let udp_port = read_u16(mut r)?
+            let key_share = read_bytes32(mut r)?
+            let caps = read_u8(mut r)?
+            .LanTransportInfo { udp_port, key_share, caps }
         },
         _ => fail ProtoError.UnknownControlKind { kind: tag },
     }

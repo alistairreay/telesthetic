@@ -34,6 +34,7 @@ pub const TELE_EV_DATAGRAM: u32 = 4;
 pub const TELE_EV_STREAM_DATA: u32 = 5;
 pub const TELE_EV_PATH_CHANGED: u32 = 6;
 pub const TELE_EV_BLE_STATE: u32 = 7;
+pub const TELE_EV_LAN_DATAGRAM: u32 = 8;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct TeleIrohConfig {
@@ -273,6 +274,11 @@ pub unsafe extern "C" fn tele_iroh_set_peer_authorized(
             return Err(TELE_IROH_ERR_ARG);
         }
         b.state.peers.lock().unwrap().authorize(id, authorized == 1);
+        if authorized == 0
+            && let Some(lan) = &b.state.lan
+        {
+            lan.remove_peer(&id);
+        }
         Ok(0)
     })
 }
@@ -383,6 +389,55 @@ pub unsafe extern "C" fn tele_iroh_ble_status(handle: u32) -> i32 {
                 .ble_status
                 .load(std::sync::atomic::Ordering::Relaxed),
         ))
+    })
+}
+/// # Safety
+/// Handle must be a valid endpoint handle returned by `tele_iroh_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tele_iroh_lan_port(handle: u32) -> i32 {
+    call(handle, |b| {
+        Ok(b.state.lan.as_ref().map_or(0, |l| i32::from(l.port())))
+    })
+}
+/// # Safety
+/// Non-null pointers must be valid for `peer_id_len` bytes (32).
+/// Returns 1 if direct LAN UDP fast-lane is armed, 0 if peer is WAN/relay or port == 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tele_iroh_lan_configure_peer(
+    handle: u32,
+    peer_id: *const u8,
+    peer_id_len: usize,
+    remote_port: u16,
+) -> i32 {
+    call(handle, |b| {
+        let id = unsafe { peer(peer_id, peer_id_len) }?;
+        let Some(lan) = &b.state.lan else {
+            return Ok(0);
+        };
+        if remote_port == 0 {
+            lan.remove_peer(&id);
+            return Ok(0);
+        }
+        let lan_addr = b.state.peer(id).ok().and_then(|p| p.direct_lan_addr());
+        Ok(i32::from(lan.configure_peer(id, lan_addr, remote_port)))
+    })
+}
+/// # Safety
+/// Non-null pointers must be valid for their declared lengths (`peer_id_len == 32`, `data_len == 36`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tele_iroh_lan_send(
+    handle: u32,
+    peer_id: *const u8,
+    peer_id_len: usize,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    call(handle, |b| {
+        let id = unsafe { peer(peer_id, peer_id_len) }?;
+        let payload = unsafe { input(data, data_len) }?;
+        let lan = b.state.lan.as_ref().ok_or(TELE_IROH_ERR_STATE)?;
+        lan.send(&id, payload)?;
+        Ok(0)
     })
 }
 /// # Safety

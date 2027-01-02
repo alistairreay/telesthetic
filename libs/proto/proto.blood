@@ -39,6 +39,7 @@ pub const CONTROL_FILE_DRAG_OFFER: u8 = 14
 pub const CONTROL_FILE_DRAG_CHUNK: u8 = 15
 pub const CONTROL_FILE_DRAG_COMPLETE: u8 = 16
 pub const CONTROL_BT_TRANSPORT_INFO: u8 = 17
+pub const CONTROL_LAN_TRANSPORT_INFO: u8 = 18
 
 pub const EDGE_LEFT: u8 = 0
 pub const EDGE_RIGHT: u8 = 1

@@ -1,4 +1,4 @@
-use crate::{ffi::*, peer::Peers};
+use crate::{ffi::*, lan_fast::LanFast, peer::Peers};
 use bytes::Bytes;
 use futures_lite::{FutureExt, StreamExt};
 use iroh::{
@@ -44,7 +44,8 @@ pub(crate) struct State {
     pub error: Mutex<String>,
     pub peers: Mutex<Peers>,
     pub max_datagram: usize,
-    pub events: Events,
+    pub events: Arc<Events>,
+    pub lan: Option<Arc<LanFast>>,
 }
 
 const RSSI_TTL: Duration = Duration::from_secs(30);
@@ -273,6 +274,8 @@ async fn start(cfg: TeleIrohConfig, key: SecretKey) -> Option<(Arc<State>, Vec<J
         None if note.is_empty() => 0,
         None => 2,
     };
+    let events = Arc::new(Events::new());
+    let lan = LanFast::start(events.clone());
     let state = Arc::new(State {
         endpoint,
         lookup,
@@ -285,7 +288,8 @@ async fn start(cfg: TeleIrohConfig, key: SecretKey) -> Option<(Arc<State>, Vec<J
             0 => 1200,
             n => n as usize,
         },
-        events: Events::new(),
+        events,
+        lan,
     });
     let mut tasks = vec![tokio::spawn(state.clone().accept())];
     if let (Some(adapter), Some(central)) = (&state.ble, central) {
@@ -317,6 +321,9 @@ pub(crate) fn destroy(id: u32) -> Result<i32, i32> {
         .ok_or(TELE_IROH_ERR_STATE)?;
     let state = &bridge.state;
     state.events.close();
+    if let Some(lan) = &state.lan {
+        lan.stop();
+    }
     for task in &bridge.tasks {
         task.abort();
     }

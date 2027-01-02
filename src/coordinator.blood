@@ -11,7 +11,9 @@ pub enum NetOp {
     ConnectTicket(str), Connect(tele_proto.PeerId), Disconnect(tele_proto.PeerId),
     Authorize { id: tele_proto.PeerId, enabled: bool },
     Control { id: tele_proto.PeerId, channel: tele_net.StreamChannel, msg: tele_proto.ControlMsg },
-    Datagram { id: tele_proto.PeerId, packet: tele_proto.Datagram, duplicate: bool }
+    Datagram { id: tele_proto.PeerId, packet: tele_proto.Datagram, duplicate: bool },
+    ConfigureLanPeer { id: tele_proto.PeerId, remote_port: u16 },
+    LanDatagram { id: tele_proto.PeerId, frame: [u8; 36] }
 }
 
 pub enum HostOp {
@@ -100,6 +102,7 @@ pub struct Coordinator {
     pub settle: PointerSettle = PointerSettle.new()
     pub reconnect: ReconnectTracker = ReconnectTracker.new()
     pub bt: BtKvmState = BtKvmState.new()
+    pub lan: LanKvmState = LanKvmState.new()
 }
 
 pub fn Coordinator.new(move config: AppConfig, local_id: tele_proto.PeerId) -> Coordinator {
@@ -148,6 +151,7 @@ pub fn Coordinator.send(mut c: Coordinator, id: tele_proto.PeerId, move payload:
     let packet = tele_proto.Datagram.new(c.seq, now, move payload)
     c.maybe_race_bt(id, packet)
     let duplicate = c.paths.should_duplicate(id, tele_net.is_critical_datagram(packet))
+    if c.try_send_lan_fast(id, packet, duplicate) { return }
     c.net_ops.push(.Datagram { id, packet, duplicate })
 }
 
@@ -230,6 +234,7 @@ priv fn Coordinator.finish_pair(mut c: Coordinator, code: u32, now: u64) {
     c.fs_ops.push(.SaveTrust)
     c.changed()
     c.send_bt_info(peer_id, true)
+    c.send_lan_info(peer_id)
     c.schedule_locate(peer_id, now, false)
 }
 
@@ -267,6 +272,7 @@ pub fn Coordinator.revoke_peer(mut c: Coordinator, id: tele_proto.PeerId, now: u
     if !c.trust.is_trusted(id) { return false }
     c.disconnect(id, now)
     c.revoke_bt_peer(id)
+    c.revoke_lan_peer(id)
     let _ = c.trust.revoke(id)
     c.reconnect.reset(id)
     let _ = c.clipboard.revoke_peer(tele_share.PeerId.from_bytes(id.bytes))
@@ -292,6 +298,8 @@ pub fn Coordinator.disconnect(mut c: Coordinator, id: tele_proto.PeerId, now: u6
     c.net_ops.retain(|op| match op {
         .Control { id: target, .. } => target != id,
         .Datagram { id: target, .. } => target != id,
+        .LanDatagram { id: target, .. } => target != id,
+        .ConfigureLanPeer { id: target, .. } => target != id,
         .Connect(target) => target != id,
         .Authorize { id: target, .. } => target != id,
         _ => true,
@@ -312,6 +320,7 @@ pub fn Coordinator.disconnect(mut c: Coordinator, id: tele_proto.PeerId, now: u6
     }
     c.paths.forget(id)
     c.on_bt_disconnect_peer(id)
+    c.on_lan_disconnect_peer(id)
     c.reset_pointer_seq(id)
     c.reconnect.on_disconnected(id, now)
     c.pending_locates.retain(|x| x.id != id)
@@ -501,6 +510,9 @@ pub fn Coordinator.on_control(mut c: Coordinator, id: tele_proto.PeerId, msg: te
                 .BtTransportInfo { bt_addr, l2cap_psm, ble_token, session_key, caps, want_bt_pair } => {
                     c.on_bt_transport_info(id, bt_addr, l2cap_psm, ble_token, session_key, caps, want_bt_pair, now)
                 },
+                .LanTransportInfo { udp_port, key_share, caps } => {
+                    c.on_lan_transport_info(id, udp_port, key_share, caps, now)
+                },
                 _ => {
                     if msg.kind() <= tele_proto.CONTROL_REMOTE_DISPLAY_STOP {
                         if p.allow_video { c.media_control(id, msg, now) }
@@ -657,6 +669,7 @@ pub fn Coordinator.build_ui_state_json(c: Coordinator) -> str {
         w.field("ble_rssi_dbm", if health is .Some(h) { h.ble_rssi_dbm } else { -127 })
         w.field("quality_score", if health is .Some(h) { h.quality_score } else { 0 })
         c.write_peer_bt_json(mut w, id)
+        c.write_peer_lan_json(mut w, id)
         w.end_object()
     }
     w.end_array()

@@ -1,0 +1,318 @@
+namespace tele_proto
+
+pub const LAN_KVM_FRAME_LEN: u64 = 36
+pub const LAN_KVM_VER: u8 = 32
+pub const LAN_KVM_VER_MASK: u8 = 240
+pub const LAN_KVM_CIPHER_MASK: u8 = 15
+
+pub const LAN_CIPHER_AUTH_SIPHASH: u8 = 1
+pub const LAN_CIPHER_AEAD_CHACHA20: u8 = 2
+
+pub const LAN_CAP_AUTH_SIPHASH: u8 = 1
+pub const LAN_CAP_AEAD_CHACHA20: u8 = 2
+pub const LAN_CAPS_ALL: u8 = 3
+
+pub const LAN_KVM_PING: u8 = 14
+pub const LAN_KVM_PONG: u8 = 15
+
+@derive(Copy, Eq, Show)
+pub enum LanCipher {
+    AuthSipHash,
+    AeadChaCha20,
+}
+
+pub fn LanCipher.id(c: LanCipher) -> u8 {
+    match c { .AuthSipHash => LAN_CIPHER_AUTH_SIPHASH, .AeadChaCha20 => LAN_CIPHER_AEAD_CHACHA20 }
+}
+
+pub fn lan_cipher_name(c: LanCipher) -> str {
+    match c {
+        .AuthSipHash => "lan-udp-siphash24",
+        .AeadChaCha20 => "lan-udp-chacha20-siphash24",
+    }
+}
+
+/// Fit-for-purpose LAN cipher policy:
+/// - Spatial motion/scroll/gestures: 64-bit SipHash-2-4 MAC (anti-spoof + anti-replay, ~180 ns).
+/// - Sensitive input (keystrokes, mouse buttons): RFC 8439 ChaCha20 encryption + 64-bit SipHash-2-4 EtM.
+/// - Non-KVM payloads (video, heartbeat, control, WAN): handled over Iroh QUIC TLS 1.3.
+pub fn select_lan_cipher(payload: DatagramPayload) -> Option<LanCipher> {
+    match payload {
+        .PointerMotion { .. } | .PointerAbs { .. } | .Scroll { .. } | .TrackpadGesture { .. } => .Some(.AuthSipHash),
+        .MouseButton { .. } | .Key { .. } => .Some(.AeadChaCha20),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct LanSessionKeys {
+    pub mac_k0: u64 = 0,
+    pub mac_k1: u64 = 0,
+    pub enc_key: [u8; 32] = [0; 32],
+    pub nonce_salt: [u8; 4] = [0; 4],
+}
+
+priv fn sha256_domain(domain: str, a: PeerId, b: PeerId, share_a: [u8; 32], share_b: [u8; 32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(domain)
+    if a < b {
+        h.update(a.bytes); h.update(share_a); h.update(b.bytes); h.update(share_b)
+    } else {
+        h.update(b.bytes); h.update(share_b); h.update(a.bytes); h.update(share_a)
+    }
+    h.finish()
+}
+
+pub fn derive_lan_session_keys(a: PeerId, b: PeerId, share_a: [u8; 32], share_b: [u8; 32]) -> LanSessionKeys {
+    let mac = sha256_domain("telesthetic-lan-mac-v1", a, b, share_a, share_b)
+    let enc_key = sha256_domain("telesthetic-lan-enc-v1", a, b, share_a, share_b)
+    let ns = sha256_domain("telesthetic-lan-nonce-v1", a, b, share_a, share_b)
+    LanSessionKeys {
+        mac_k0: std.bytes.load_u64_le(mac, 0) ^ std.bytes.load_u64_le(mac, 16),
+        mac_k1: std.bytes.load_u64_le(mac, 8) ^ std.bytes.load_u64_le(mac, 24),
+        enc_key,
+        nonce_salt: [ns[0], ns[1], ns[2], ns[3]],
+    }
+}
+
+@overflow(wrap)
+priv fn rotl32(v: u32, n: u32) -> u32 { (v << n) | (v >> (32u32 - n)) }
+
+@overflow(wrap)
+priv fn qr(mut st: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    st[a] += st[b]; st[d] = rotl32(st[d] ^ st[a], 16)
+    st[c] += st[d]; st[b] = rotl32(st[b] ^ st[c], 12)
+    st[a] += st[b]; st[d] = rotl32(st[d] ^ st[a], 8)
+    st[c] += st[d]; st[b] = rotl32(st[b] ^ st[c], 7)
+}
+
+/// Standard RFC 8439 ChaCha20 64-byte keystream block.
+@overflow(wrap)
+pub fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    let init: [u32; 16] = [
+        0x61707865u32, 0x3320646eu32, 0x79622d32u32, 0x6b206574u32,
+        std.bytes.load_u32_le(key, 0),  std.bytes.load_u32_le(key, 4),
+        std.bytes.load_u32_le(key, 8),  std.bytes.load_u32_le(key, 12),
+        std.bytes.load_u32_le(key, 16), std.bytes.load_u32_le(key, 20),
+        std.bytes.load_u32_le(key, 24), std.bytes.load_u32_le(key, 28),
+        counter,
+        std.bytes.load_u32_le(nonce, 0), std.bytes.load_u32_le(nonce, 4), std.bytes.load_u32_le(nonce, 8),
+    ]
+    let w = init
+    for _ in 0..10 {
+        qr(mut w, 0, 4, 8, 12); qr(mut w, 1, 5, 9, 13); qr(mut w, 2, 6, 10, 14); qr(mut w, 3, 7, 11, 15)
+        qr(mut w, 0, 5, 10, 15); qr(mut w, 1, 6, 11, 12); qr(mut w, 2, 7, 8, 13); qr(mut w, 3, 4, 9, 14)
+    }
+    let out: [u8; 64] = [0; 64]
+    for i in 0u64..16 {
+        let v = w[i] + init[i]
+        out[i * 4] = (v & 255).to_u8()
+        out[i * 4 + 1] = ((v >> 8) & 255).to_u8()
+        out[i * 4 + 2] = ((v >> 16) & 255).to_u8()
+        out[i * 4 + 3] = ((v >> 24) & 255).to_u8()
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum LanKvmPayload {
+    PointerMotion { dx: i32, dy: i32, tx_us_lo: u32 },
+    PointerAbs { x: i32, y: i32, display_id: u32, tx_us_lo: u32 },
+    MouseButton { button: u16, pressed: bool, tx_us_lo: u32 },
+    Scroll { dx_256: i32, dy_256: i32, smooth: bool, tx_us_lo: u32 },
+    Key { scancode: u32, pressed: bool, modifiers: u32, tx_us_lo: u32 },
+    TrackpadGesture { kind: u8, phase: u8, dx: i32, dy: i32, scale_milli: i16, rotation_milli: i16 },
+    LanPing { tx_us_lo: u32 },
+    LanPong { echo_us_lo: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct LanKvmFrame {
+    pub seq: u32,
+    pub cipher: LanCipher,
+    pub payload: LanKvmPayload,
+}
+
+priv fn put32(mut b: [u8; 36], at: u64, v: u32) {
+    b[at] = ((v >> 24) & 255).to_u8()
+    b[at + 1] = ((v >> 16) & 255).to_u8()
+    b[at + 2] = ((v >> 8) & 255).to_u8()
+    b[at + 3] = (v & 255).to_u8()
+}
+
+priv fn put16(mut b: [u8; 36], at: u64, v: u16) {
+    b[at] = ((v >> 8) & 255).to_u8()
+    b[at + 1] = (v & 255).to_u8()
+}
+
+priv fn put64_le(mut b: [u8; 36], at: u64, v: u64) {
+    for i in 0u64..8 { b[at + i] = ((v >> (i * 8).to_u32()) & 255).to_u8() }
+}
+
+priv fn get32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn get16(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
+
+priv fn get_i16(b: [u8], at: u64) -> i16 {
+    let v = get16(b, at).to_i32()
+    if v >= 32768 { (v - 65536).to_i16() } else { v.to_i16() }
+}
+
+priv fn lan_nonce(buf: [u8], salt: [u8; 4]) -> [u8; 12] {
+    [buf[4], buf[5], buf[6], buf[7], buf[12], buf[13], buf[14], buf[15], salt[0], salt[1], salt[2], salt[3]]
+}
+
+pub fn lan_kvm_from_datagram(pkt: Datagram) -> Option<LanKvmFrame> {
+    let cipher = select_lan_cipher(pkt.payload)?
+    let tx_lo = (pkt.timestamp_us & 0xffffffffu64).to_u32()
+    let payload: LanKvmPayload = match pkt.payload {
+        .PointerMotion { dx, dy, .. } => .PointerMotion { dx, dy, tx_us_lo: tx_lo },
+        .PointerAbs { x, y, display_id } => .PointerAbs { x, y, display_id, tx_us_lo: tx_lo },
+        .MouseButton { button, pressed } => .MouseButton { button, pressed, tx_us_lo: tx_lo },
+        .Scroll { dx_256, dy_256, smooth } => .Scroll { dx_256, dy_256, smooth, tx_us_lo: tx_lo },
+        .Key { scancode, pressed, modifiers } => .Key { scancode, pressed, modifiers, tx_us_lo: tx_lo },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } =>
+            .TrackpadGesture { kind, phase, dx, dy,
+                scale_milli: std.num.clamp<i32>(scale_milli, -32768, 32767).to_i16(),
+                rotation_milli: std.num.clamp<i32>(rotation_milli, -32768, 32767).to_i16() },
+        _ => return .None,
+    }
+    .Some(LanKvmFrame { seq: pkt.seq, cipher, payload })
+}
+
+pub fn datagram_from_lan_kvm(frame: LanKvmFrame, full_ts_us: u64) -> Option<Datagram> {
+    let payload: DatagramPayload = match frame.payload {
+        .PointerMotion { dx, dy, .. } => .PointerMotion { dx, dy, seq_dup: 0 },
+        .PointerAbs { x, y, display_id, .. } => .PointerAbs { x, y, display_id },
+        .MouseButton { button, pressed, .. } => .MouseButton { button, pressed },
+        .Scroll { dx_256, dy_256, smooth, .. } => .Scroll { dx_256, dy_256, smooth },
+        .Key { scancode, pressed, modifiers, .. } => .Key { scancode, pressed, modifiers },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } =>
+            .TrackpadGesture { kind, phase, dx, dy, scale_milli: scale_milli.to_i32(), rotation_milli: rotation_milli.to_i32() },
+        _ => return .None,
+    }
+    .Some(Datagram.new(frame.seq, full_ts_us, payload))
+}
+
+pub fn LanKvmPayload.tx_us_lo(p: LanKvmPayload) -> Option<u32> {
+    match p {
+        .PointerMotion { tx_us_lo, .. } => .Some(tx_us_lo),
+        .PointerAbs { tx_us_lo, .. } => .Some(tx_us_lo),
+        .MouseButton { tx_us_lo, .. } => .Some(tx_us_lo),
+        .Scroll { tx_us_lo, .. } => .Some(tx_us_lo),
+        .Key { tx_us_lo, .. } => .Some(tx_us_lo),
+        _ => .None,
+    }
+}
+
+pub fn encode_lan_kvm(frame: LanKvmFrame, sender_id: PeerId, keys: LanSessionKeys) -> [u8; 36] {
+    let buf: [u8; 36] = [0; 36]
+    buf[0] = LAN_KVM_VER | frame.cipher.id()
+    for i in 0u64..8 { buf[4 + i] = sender_id.bytes[i] }
+    put32(mut buf, 12, frame.seq)
+    match frame.payload {
+        .PointerMotion { dx, dy, tx_us_lo } => {
+            buf[1] = DATAGRAM_POINTER_MOTION
+            put32(mut buf, 16, dx.cast_unsigned()); put32(mut buf, 20, dy.cast_unsigned()); put32(mut buf, 24, tx_us_lo)
+        },
+        .PointerAbs { x, y, display_id, tx_us_lo } => {
+            buf[1] = DATAGRAM_POINTER_ABS
+            put16(mut buf, 2, (display_id & 65535u32).to_u16())
+            put32(mut buf, 16, x.cast_unsigned()); put32(mut buf, 20, y.cast_unsigned()); put32(mut buf, 24, tx_us_lo)
+        },
+        .MouseButton { button, pressed, tx_us_lo } => {
+            buf[1] = DATAGRAM_MOUSE_BUTTON
+            buf[16] = if pressed { 1 } else { 0 }
+            put16(mut buf, 18, button)
+            put32(mut buf, 24, tx_us_lo)
+        },
+        .Scroll { dx_256, dy_256, smooth, tx_us_lo } => {
+            buf[1] = DATAGRAM_SCROLL
+            buf[2] = if smooth { 1 } else { 0 }
+            put32(mut buf, 16, dx_256.cast_unsigned()); put32(mut buf, 20, dy_256.cast_unsigned()); put32(mut buf, 24, tx_us_lo)
+        },
+        .Key { scancode, pressed, modifiers, tx_us_lo } => {
+            buf[1] = DATAGRAM_KEY
+            put32(mut buf, 16, scancode)
+            put32(mut buf, 20, (modifiers & 4294901760u32) | (if pressed { 1u32 } else { 0u32 }))
+            put32(mut buf, 24, tx_us_lo)
+        },
+        .TrackpadGesture { kind, phase, dx, dy, scale_milli, rotation_milli } => {
+            buf[1] = DATAGRAM_TRACKPAD_GESTURE
+            buf[2] = kind; buf[3] = phase
+            put32(mut buf, 16, dx.cast_unsigned()); put32(mut buf, 20, dy.cast_unsigned())
+            put16(mut buf, 24, (scale_milli.to_i32().cast_unsigned() & 65535u32).to_u16())
+            put16(mut buf, 26, (rotation_milli.to_i32().cast_unsigned() & 65535u32).to_u16())
+        },
+        .LanPing { tx_us_lo } => {
+            buf[1] = LAN_KVM_PING
+            put32(mut buf, 16, tx_us_lo)
+        },
+        .LanPong { echo_us_lo } => {
+            buf[1] = LAN_KVM_PONG
+            put32(mut buf, 16, echo_us_lo)
+        },
+    }
+    if frame.cipher == .AeadChaCha20 {
+        let ks = chacha20_block(keys.enc_key, 1, lan_nonce(buf, keys.nonce_salt))
+        for i in 0u64..12 { buf[16 + i] = buf[16 + i] ^ ks[i] }
+    }
+    let mac = siphash24(keys.mac_k0, keys.mac_k1, buf[0..28])
+    put64_le(mut buf, 28, mac)
+    buf
+}
+
+pub fn decode_lan_kvm(raw: [u8], keys: LanSessionKeys) -> LanKvmFrame fails { ProtoError } {
+    if raw.len() != LAN_KVM_FRAME_LEN { fail ProtoError.Truncated }
+    if (raw[0] & LAN_KVM_VER_MASK) != LAN_KVM_VER { fail ProtoError.UnsupportedVersion { got: raw[0] } }
+    let cid = raw[0] & LAN_KVM_CIPHER_MASK
+    let cipher: LanCipher = if cid == LAN_CIPHER_AUTH_SIPHASH { .AuthSipHash }
+        else if cid == LAN_CIPHER_AEAD_CHACHA20 { .AeadChaCha20 }
+        else { fail ProtoError.InvalidField { code: raw[0] } }
+    let got_mac = std.bytes.load_u64_le(raw, 28)
+    let want_mac = siphash24(keys.mac_k0, keys.mac_k1, raw[0..28])
+    if (got_mac ^ want_mac) != 0 { fail ProtoError.InvalidField { code: 255 } }
+    let kind = raw[1]
+    // Downgrade guard: sensitive input (keys, mouse buttons) MUST be encrypted with ChaCha20.
+    if (kind == DATAGRAM_KEY || kind == DATAGRAM_MOUSE_BUTTON) && cipher != .AeadChaCha20 {
+        fail ProtoError.InvalidField { code: kind }
+    }
+    let body: [u8; 12] = [0; 12]
+    for i in 0u64..12 { body[i] = raw[16 + i] }
+    if cipher == .AeadChaCha20 {
+        let ks = chacha20_block(keys.enc_key, 1, lan_nonce(raw, keys.nonce_salt))
+        for i in 0u64..12 { body[i] = body[i] ^ ks[i] }
+    }
+    let seq = get32(raw, 12)
+    let payload: LanKvmPayload = match kind {
+        DATAGRAM_POINTER_MOTION => .PointerMotion {
+            dx: get32(body, 0).cast_signed(), dy: get32(body, 4).cast_signed(), tx_us_lo: get32(body, 8),
+        },
+        DATAGRAM_POINTER_ABS => .PointerAbs {
+            x: get32(body, 0).cast_signed(), y: get32(body, 4).cast_signed(),
+            display_id: get16(raw, 2).to_u32(), tx_us_lo: get32(body, 8),
+        },
+        DATAGRAM_MOUSE_BUTTON => .MouseButton {
+            button: get16(body, 2), pressed: body[0] != 0, tx_us_lo: get32(body, 8),
+        },
+        DATAGRAM_SCROLL => .Scroll {
+            dx_256: get32(body, 0).cast_signed(), dy_256: get32(body, 4).cast_signed(),
+            smooth: raw[2] != 0, tx_us_lo: get32(body, 8),
+        },
+        DATAGRAM_KEY => {
+            let v = get32(body, 4)
+            .Key { scancode: get32(body, 0), pressed: (v & 1u32) != 0, modifiers: v & 4294901760u32, tx_us_lo: get32(body, 8) }
+        },
+        DATAGRAM_TRACKPAD_GESTURE => .TrackpadGesture {
+            kind: raw[2], phase: raw[3],
+            dx: get32(body, 0).cast_signed(), dy: get32(body, 4).cast_signed(),
+            scale_milli: get_i16(body, 8), rotation_milli: get_i16(body, 10),
+        },
+        LAN_KVM_PING => .LanPing { tx_us_lo: get32(body, 0) },
+        LAN_KVM_PONG => .LanPong { echo_us_lo: get32(body, 0) },
+        _ => fail ProtoError.UnknownDatagramKind { kind },
+    }
+    LanKvmFrame { seq, cipher, payload }
+}
