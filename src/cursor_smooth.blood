@@ -44,6 +44,7 @@ pub struct CursorSmoother {
     pub display_x: i32 = 0,
     pub display_y: i32 = 0,
     pub display_id: u32 = 0,
+    pub cadence_us: u64 = SMOOTH_CADENCE_US,
     pub last_burst_gap_us: u64 = 0,
     priv has_sample: bool = false,
     priv last_tick_us: u64 = 0,
@@ -58,6 +59,25 @@ pub fn CursorSmoother.set_display(mut s: CursorSmoother, id: u32, x: i32, y: i32
     s.display_y = y
     s.display_w = if w > 0 { w } else { 1 }
     s.display_h = if h > 0 { h } else { 1 }
+}
+
+pub fn CursorSmoother.set_refresh_mhz(mut s: CursorSmoother, refresh_mhz: u32) {
+    s.cadence_us = if refresh_mhz > 0 && refresh_mhz <= 65000 { 16000 }
+        else if refresh_mhz > 65000 && refresh_mhz <= 95000 { 10500 }
+        else { SMOOTH_CADENCE_US }
+}
+
+pub fn CursorSmoother.needs_tick(s: CursorSmoother, now_us: u64) -> bool {
+    if !s.active || !s.has_sample { return false }
+    let dx = s.target_x - s.cur_x
+    let dy = s.target_y - s.cur_y
+    if dx * dx + dy * dy >= 0.01 { return true }
+    if s.is_degraded(now_us) {
+        let gap = now_us.saturating_sub(s.last_rx_us)
+        let spd2 = s.vel_x * s.vel_x + s.vel_y * s.vel_y
+        if gap < GLIDE_END_US && spd2 > 1600.0 { return true }
+    }
+    false
 }
 
 pub fn CursorSmoother.reset(mut s: CursorSmoother, x: i32, y: i32, now_us: u64) {
@@ -180,7 +200,7 @@ pub fn CursorSmoother.on_pointer_abs(mut s: CursorSmoother, x: i32, y: i32, disp
 
 pub fn CursorSmoother.tick_emit(mut s: CursorSmoother, now_us: u64) -> Option<tele_host.TeleHostInputEvent> {
     if !s.active || !s.has_sample { return .None }
-    if now_us.saturating_sub(s.last_emit_us) < SMOOTH_CADENCE_US { return .None }
+    if now_us.saturating_sub(s.last_emit_us) < s.cadence_us { return .None }
     let degraded = s.is_degraded(now_us)
     let err_x = s.target_x - s.cur_x
     let err_y = s.target_y - s.cur_y
@@ -372,17 +392,61 @@ pub fn ReconnectTracker.poll_due(mut r: ReconnectTracker, id: tele_proto.PeerId,
 }
 
 pub fn Coordinator.sync_smoother_display(mut c: Coordinator, display_id: u32, x: i32, y: i32) {
+    if c.smoother.display_id != 0 && (display_id == 0 || display_id == c.smoother.display_id) { return }
     let .Some(n) = tele_layout.get_peer(c.layout, c.local_id.to_hex()) else { return }
     for d in n.displays {
         if (display_id != 0 && d.id == display_id) || d.contains_native(x, y) {
             c.smoother.set_display(d.id, d.x, d.y, d.width.to_i32(), d.height.to_i32())
+            c.smoother.set_refresh_mhz(d.refresh_mhz)
             return
         }
     }
     if !n.displays.is_empty() {
         let d = n.displays[0]
         c.smoother.set_display(d.id, d.x, d.y, d.width.to_i32(), d.height.to_i32())
+        c.smoother.set_refresh_mhz(d.refresh_mhz)
     }
+}
+
+@derive(Copy)
+pub struct RemoteMotionPacer {
+    pub pending: bool = false,
+    pub dx: i32 = 0,
+    pub dy: i32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub last_tx_us: u64 = 0,
+}
+
+pub fn RemoteMotionPacer.clear(mut p: RemoteMotionPacer) {
+    p.pending = false; p.dx = 0; p.dy = 0
+}
+
+pub fn RemoteMotionPacer.add(mut p: RemoteMotionPacer, ev: tele_host.TeleHostInputEvent) {
+    p.pending = true
+    p.dx = p.dx.saturating_add(ev.dx)
+    p.dy = p.dy.saturating_add(ev.dy)
+    p.x = ev.x; p.y = ev.y
+}
+
+pub fn RemoteMotionPacer.take_if(mut p: RemoteMotionPacer, now_us: u64, cadence_us: u64, force: bool) -> Option<tele_host.TeleHostInputEvent> {
+    if !p.pending { return .None }
+    if !force && p.last_tx_us != 0 && now_us.saturating_sub(p.last_tx_us) < cadence_us { return .None }
+    let ev = tele_host.TeleHostInputEvent {
+        kind: tele_host.TELE_IN_POINTER_MOTION, x: p.x, y: p.y, dx: p.dx, dy: p.dy, timestamp_us: now_us,
+    }
+    p.pending = false; p.dx = 0; p.dy = 0; p.last_tx_us = now_us
+    .Some(ev)
+}
+
+pub fn Coordinator.target_pointer_pacing_us(c: Coordinator) -> u64 {
+    let .RemoteControlling { peer_id } = c.owner else { return 7500 }
+    let .Some(n) = tele_layout.get_peer(c.layout, peer_id.to_hex()) else { return 7500 }
+    let max_mhz: u32 = 0
+    for d in n.displays { if d.refresh_mhz > max_mhz { max_mhz = d.refresh_mhz } }
+    if max_mhz > 0 && max_mhz <= 65000 { 14500 }
+    else if max_mhz > 65000 && max_mhz <= 95000 { 10000 }
+    else { 7500 }
 }
 
 pub fn Coordinator.tick_jitter_mitigation(mut c: Coordinator, now: u64) {

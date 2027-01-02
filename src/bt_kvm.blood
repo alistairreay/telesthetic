@@ -373,6 +373,11 @@ pub fn Coordinator.tick_bt(mut c: Coordinator, now: u64) {
     }
 }
 
+pub fn Coordinator.has_active_bt_lane(c: Coordinator) -> bool {
+    for p in c.bt.peers { if p.active_lane != tele_host.TELE_BT_LANE_NONE { return true } }
+    false
+}
+
 pub fn Coordinator.bt_pair_by_target(mut c: Coordinator, target: u64, now: u64) {
     for p in c.trust.peers_view() {
         if peer_num_id(p.peer_id) == target {

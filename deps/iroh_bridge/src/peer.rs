@@ -440,7 +440,7 @@ impl Peer {
             }
             tokio::select! {
                 event=events.next()=>if event.is_none(){return;},
-                _=tokio::time::sleep(Duration::from_secs(1)),if self.state.ble.is_some()=>{}
+                _=tokio::time::sleep(Duration::from_secs(5)),if self.state.ble.is_some()=>{}
             }
         }
     }

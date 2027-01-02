@@ -116,7 +116,7 @@ typedef struct TeleLinuxHost {
     int32_t cursor_x, cursor_y, last_abs_x, last_abs_y;
     int64_t scroll_v_acc, scroll_h_acc;
     int32_t scroll_v_detent, scroll_h_detent;
-    uint8_t cursor_visible;
+    uint8_t cursor_visible, abs_seeded;
     int32_t display_x, display_y;
     uint32_t display_w, display_h;
     TeleHostWindowInfo parked[16], drag;

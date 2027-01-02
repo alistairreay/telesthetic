@@ -156,7 +156,7 @@ pub(crate) fn get(id: u32) -> Result<Arc<BridgeInstance>, i32> {
 
 pub(crate) fn create(cfg: TeleIrohConfig) -> Option<(u32, TeleIrohIdentity)> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(if cfg!(target_arch = "arm") { 1 } else { 2 })
         .enable_all()
         .build()
         .ok()?;
