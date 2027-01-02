@@ -325,6 +325,10 @@ static TeleHoverButton *textBtn(NSView *p, NSRect f, NSString *title, CGFloat pt
 @interface TeleLight : NSPanel
 @property NSUInteger generation;
 @property BOOL lit;
+@property unsigned style;
+@property float pos;
+@property CFTimeInterval updated;
+@property(strong) CALayer *spine, *trail;
 @end
 @implementation TeleLight
 @end
@@ -605,6 +609,7 @@ static TeleHoverButton *textBtn(NSView *p, NSRect f, NSString *title, CGFloat pt
 @end
 
 void tele_mac_ui_init(TeleMacHost *h) {
+    h->ui.edge_style = 1;
     if (h->headless) return;
     tele_mac_main(^{ TeleTray *t = [TeleTray new]; t.host = h; [t build]; h->ui.controller = t; [t render:@{}]; });
 }
@@ -661,72 +666,7 @@ int32_t tele_host_ui_update_state_json(uint32_t handle, const uint8_t *json, siz
     }
 }
 
-static void glow(TeleTray *tray, unsigned edges, float intensity) {
-    NSRect r = NSScreen.screens.firstObject.frame;
-    if (NSIsEmptyRect(r)) edges = 0;
-    NSRect strips[] = {NSMakeRect(NSMinX(r), NSMinY(r), 18, NSHeight(r)), NSMakeRect(NSMaxX(r) - 18, NSMinY(r), 18, NSHeight(r)),
-                       NSMakeRect(NSMinX(r), NSMaxY(r) - 18, NSWidth(r), 18), NSMakeRect(NSMinX(r), NSMinY(r), NSWidth(r), 18)};
-    CGPoint starts[] = {{0, .5}, {1, .5}, {.5, 1}, {.5, 0}};
-    for (unsigned i = 0; i < 4; i++) {
-        BOOL on = (edges & (1u << i)) != 0;
-        TeleLight *panel = tray.lights[@(i)];
-        if (!on && !panel.lit) continue;
-        if (!panel) {
-            panel = [[TeleLight alloc] initWithContentRect:strips[i]
-                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
-            panel.opaque = panel.hasShadow = panel.hidesOnDeactivate = NO;
-            panel.backgroundColor = NSColor.clearColor; panel.ignoresMouseEvents = YES; panel.level = NSStatusWindowLevel;
-            panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-            CAGradientLayer *layer = [CAGradientLayer layer];
-            layer.startPoint = starts[i]; layer.endPoint = CGPointMake(1 - starts[i].x, 1 - starts[i].y);
-            panel.contentView.layer = layer; panel.contentView.wantsLayer = YES; panel.alphaValue = 0;
-            tray.lights[@(i)] = panel;
-        }
-        if (on) {
-            [panel setFrame:strips[i] display:NO];
-            CAGradientLayer *layer = (CAGradientLayer *)panel.contentView.layer;
-            NSColor *accent = NSColor.controlAccentColor;
-            layer.locations = @[ @0, @.18, @.52, @1 ];
-            layer.colors = @[(id)[accent colorWithAlphaComponent:.58 * intensity].CGColor,
-                             (id)[accent colorWithAlphaComponent:.31 * intensity].CGColor,
-                             (id)[accent colorWithAlphaComponent:.09 * intensity].CGColor,
-                             (id)[accent colorWithAlphaComponent:0].CGColor];
-            if (panel.lit) continue;
-            [panel orderFrontRegardless];
-        }
-        panel.lit = on;
-        NSUInteger token = ++panel.generation;
-        __weak TeleLight *wp = panel;
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
-            c.duration = on ? .14 : .22;
-            c.timingFunction = [CAMediaTimingFunction functionWithName:on ? kCAMediaTimingFunctionEaseOut : kCAMediaTimingFunctionEaseIn];
-            panel.animator.alphaValue = on ? 1 : 0;
-        } completionHandler:^{ if (!on && token == wp.generation) [wp orderOut:nil]; }];
-    }
-}
-
-int32_t tele_host_ui_show_edge_glow(uint32_t handle, uint32_t edges, float intensity) {
-    TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);
-    if (!isfinite(intensity)) return TELE_HOST_ERR_ARG;
-    intensity = fminf(1, fmaxf(0, intensity)); edges = intensity > 0 ? edges & 15 : 0;
-    os_unfair_lock_lock(&h->lock); h->ui.edges = edges; h->ui.intensity = edges ? intensity : 0; os_unfair_lock_unlock(&h->lock);
-    if (!h->headless)
-        tele_mac_main(^{
-            os_unfair_lock_lock(&h->lock); unsigned cur = h->ui.edges; float str = h->ui.intensity; os_unfair_lock_unlock(&h->lock);
-            glow(h->ui.controller, cur, str);
-        });
-    return TELE_HOST_OK;
-}
-
-int32_t tele_host_ui_poll_action(uint32_t handle, TeleHostUiAction *out) {
-    TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);
-    if (!out) return TELE_HOST_ERR_ARG;
-    os_unfair_lock_lock(&h->lock);
-    int found = h->ui.count != 0; *out = (TeleHostUiAction){0};
-    if (found) { *out = h->ui.actions[h->ui.head]; h->ui.head = (h->ui.head + 1) % 64; h->ui.count--; }
-    os_unfair_lock_unlock(&h->lock);
-    return found;
-}
+#import "edge_mac.h"
 
 int32_t tele_host_ui_pump(uint32_t handle, uint32_t timeout) {
     TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);

@@ -41,8 +41,8 @@ typedef struct TeleMacHost {
         size_t text_len[16];
         unsigned text_head, text_count;
         NSDictionary *parsed;
-        uint32_t edges;
-        float intensity;
+        uint32_t edges, edge_style;
+        float intensity, pos_norm, proximity;
         id controller;
         id onboarding;
         uint8_t onboarding_shown, onboarding_dismissed;

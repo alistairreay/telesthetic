@@ -444,19 +444,13 @@ static void share(uint32_t host, id<TelePasteboard> board) {
 static void exportedSymbols(void) {
     typedef void (*Symbol)(void);
     static Symbol const volatile exports[] = {
-        (Symbol)tele_host_init,
-        (Symbol)tele_host_shutdown,
-        (Symbol)tele_host_capabilities,
-        (Symbol)tele_host_read_clock,
+        (Symbol)tele_host_init, (Symbol)tele_host_shutdown,
+        (Symbol)tele_host_capabilities, (Symbol)tele_host_read_clock,
         (Symbol)tele_host_list_displays,
-        (Symbol)tele_host_create_virtual_display,
-        (Symbol)tele_host_destroy_virtual_display,
-        (Symbol)tele_host_active_drag_window,
-        (Symbol)tele_host_park_window,
-        (Symbol)tele_host_input_set_capture,
-        (Symbol)tele_host_input_poll,
-        (Symbol)tele_host_input_inject,
-        (Symbol)tele_host_input_release_all,
+        (Symbol)tele_host_create_virtual_display, (Symbol)tele_host_destroy_virtual_display,
+        (Symbol)tele_host_active_drag_window, (Symbol)tele_host_park_window,
+        (Symbol)tele_host_input_set_capture, (Symbol)tele_host_input_poll,
+        (Symbol)tele_host_input_inject, (Symbol)tele_host_input_release_all,
         (Symbol)tele_host_cursor_warp,
         (Symbol)tele_host_stream_start_capture,
         (Symbol)tele_host_stream_reconfigure,
@@ -475,14 +469,13 @@ static void exportedSymbols(void) {
         (Symbol)tele_host_dnd_active_files,
         (Symbol)tele_host_dnd_begin_native_drag,
         (Symbol)tele_host_ui_update_state_json,
-        (Symbol)tele_host_ui_show_edge_glow,
+        (Symbol)tele_host_ui_set_edge_style, (Symbol)tele_host_ui_show_edge_glow, (Symbol)tele_host_ui_show_edge_indicator,
         (Symbol)tele_host_ui_poll_action,
         (Symbol)tele_host_ui_poll_text,
         (Symbol)tele_host_ui_pump,
     };
-    _Static_assert(sizeof exports / sizeof *exports == 35, "macOS host ABI");
-    for (size_t i = 0; i < 35; ++i)
-        assert(exports[i]);
+    _Static_assert(sizeof exports / sizeof *exports == 37, "macOS host ABI");
+    for (size_t i = 0; i < 37; ++i) assert(exports[i]);
 }
 
 extern TeleHostUiAction telePeerAction(NSDictionary *, unsigned);
@@ -678,7 +671,13 @@ static void ui(uint32_t host, TeleMacHost *h) {
     const uint8_t trailing[] = "{\"x\":[1,]}";
     assert(tele_host_ui_update_state_json(host, trailing, sizeof trailing - 1) == BAD);
     assert(h->ui.parsed == state && !h->ui.controller);
+    assert(!tele_host_ui_show_edge_indicator(host, 17, .28f, -1, 2));
+    assert(h->ui.edges == 1 && h->ui.pos_norm == 0 && h->ui.proximity == 1);
+    assert(tele_host_ui_show_edge_indicator(host, 2, 1, NAN, 0) == BAD);
+    assert(tele_host_ui_show_edge_indicator(host, 2, 1, 0, INFINITY) == BAD);
+    assert(h->ui.edges == 1 && h->ui.proximity == 1);
     assert(!tele_host_ui_show_edge_glow(host, 15, 2));
+    assert(h->ui.pos_norm == .5f && h->ui.proximity == 0);
     assert(h->ui.edges == 15 && h->ui.intensity == 1);
     assert(tele_host_ui_show_edge_glow(host, 1, NAN) == BAD);
     assert(!tele_host_ui_show_edge_glow(host, 4, -1) && !h->ui.edges);
@@ -699,7 +698,7 @@ static void ui(uint32_t host, TeleMacHost *h) {
     assert(tele_host_ui_poll_action(host, NULL) == BAD);
     assert(!tele_host_ui_pump(host, 10));
 }
-
+#import "test_edge.h"
 int main(void) {
     __weak id inputState, viewerState, displayState, clipboard, parsed;
     assert(!NSApp);
@@ -725,6 +724,7 @@ int main(void) {
         viewerLifetime(host,h);
         share(host, h->share.pasteboard);
         ui(host, h);
+        testEdgeRaster(host,h);
         retryRead(host, h);
         TeleHostBtLocalInfo bi; TeleHostBtPeerConfig bc = {.l2cap_psm = TELE_BT_KVM_PSM_DEFAULT, .enable_l2cap = 1, .enable_ble_gatt = 1};
         TeleHostBtPeerStats bs; TeleHostBtFrame bf[2]; uint8_t pid[32] = {9}, addr[6] = {2,16,90,49,0,4}, fr[20] = {0xb2};

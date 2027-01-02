@@ -1,0 +1,101 @@
+namespace tele_core
+
+// Keep application RTT separate from smoothed transport and LAN probe metrics.
+// Multiple probes may overlap during remote control and a periodic stats poll.
+pub struct HeartbeatWindow {
+    id: tele_proto.PeerId
+    probes: [u64; 8] = [0; 8]
+    probe_next: u64 = 0
+    samples: [u32; 64] = [0; 64]
+    next: u64 = 0
+    count: u64 = 0
+}
+
+@derive(Copy)
+pub struct HeartbeatStats {
+    p50_us: u32 = 0
+    p95_us: u32 = 0
+    max_us: u32 = 0
+    jitter_us: u32 = 0
+    count: u64 = 0
+}
+
+pub fn Coordinator.track_probe(mut c: Coordinator, id: tele_proto.PeerId, tx: u64) {
+    for i in 0..c.heartbeats.len() {
+        if c.heartbeats[i].id == id {
+            c.heartbeats[i].probe(tx)
+            return
+        }
+    }
+    let window = HeartbeatWindow { id }
+    window.probe(tx)
+    c.heartbeats.push(move window)
+}
+
+priv fn HeartbeatWindow.probe(mut window: HeartbeatWindow, tx: u64) {
+    for pending in window.probes { if pending == tx { return } }
+    window.probes[window.probe_next] = tx
+    window.probe_next = (window.probe_next + 1) % 8
+}
+
+pub fn Coordinator.record_echo(mut c: Coordinator, id: tele_proto.PeerId, echo: u64, now: u64) {
+    if echo == 0 || now < echo { return }
+    for i in 0..c.heartbeats.len() {
+        if c.heartbeats[i].id != id { continue }
+        for j in 0..8 {
+            if c.heartbeats[i].probes[j] == echo {
+                c.heartbeats[i].probes[j] = 0
+                c.heartbeats[i].add_sample(std.num.min<u64>(now - echo, 4294967295).to_u32())
+                return
+            }
+        }
+        return
+    }
+}
+
+pub fn HeartbeatWindow.add_sample(mut window: HeartbeatWindow, us: u32) {
+    window.samples[window.next] = us
+    window.next = (window.next + 1) % 64
+    if window.count < 64 { window.count += 1 }
+}
+
+// Only sort on status reads. Jitter is the mean absolute successive RTT
+// difference in chronological order, excluding the newest-to-oldest boundary.
+pub fn HeartbeatWindow.stats(window: HeartbeatWindow) -> HeartbeatStats {
+    let n = window.count
+    if n == 0 { return HeartbeatStats {} }
+    let sorted = Vec.new<u32>()
+    let total: u64 = 0
+    let prev: u32 = 0
+    for i in 0..n {
+        let sample = window.samples[(window.next + 64 - n + i) % 64]
+        if i > 0 {
+            total += (if prev > sample { prev - sample } else { sample - prev }).to_u64()
+        }
+        prev = sample
+        sorted.push(sample)
+    }
+    sorted.sort_by { a, b => a.cmp(b) }
+    HeartbeatStats {
+        p50_us: sorted[(n - 1) / 2],
+        p95_us: sorted[(95 * n - 1) / 100],
+        max_us: sorted[n - 1],
+        jitter_us: if n > 1 { (total / (n - 1)).to_u32() } else { 0 },
+        count: n,
+    }
+}
+
+pub fn Coordinator.heartbeat_stats(c: Coordinator, id: tele_proto.PeerId) -> HeartbeatStats {
+    for window in c.heartbeats {
+        if window.id == id { return window.stats() }
+    }
+    HeartbeatStats {}
+}
+
+pub fn HeartbeatStats.write_json(stats: HeartbeatStats, mut w: std.json.Writer) {
+    w.field("rtt_samples", stats.count)
+    w.field("rtt_p50_ms", stats.p50_us.to_f64() / 1000.0)
+    w.field("rtt_p95_ms", stats.p95_us.to_f64() / 1000.0)
+    w.field("rtt_max_ms", stats.max_us.to_f64() / 1000.0)
+    w.field("jitter_ms", stats.jitter_us.to_f64() / 1000.0)
+}

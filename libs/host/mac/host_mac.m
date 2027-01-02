@@ -315,6 +315,7 @@ uint32_t tele_host_init(uint8_t headless) {
         h = &s->host;
         h->handle = (++s->generation << 4) | i;
         h->headless = !!headless;
+        h->ui.pos_norm = .5f;
         s->refs = 1;
         break;
     }
@@ -388,6 +389,16 @@ void tele_mac_ui_push_action(TeleMacHost *h, const TeleHostUiAction *act) {
     }
     h->ui.actions[(h->ui.head + h->ui.count++) % 64] = *act;
     os_unfair_lock_unlock(&h->lock);
+}
+
+int32_t tele_host_ui_poll_action(uint32_t handle, TeleHostUiAction *out) {
+    TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);
+    if (!out) return TELE_HOST_ERR_ARG;
+    os_unfair_lock_lock(&h->lock);
+    int found = h->ui.count != 0; *out = (TeleHostUiAction){0};
+    if (found) { *out = h->ui.actions[h->ui.head]; h->ui.head = (h->ui.head + 1) % 64; h->ui.count--; }
+    os_unfair_lock_unlock(&h->lock);
+    return found;
 }
 
 uint8_t tele_mac_pasteboard_types_are_private(NSArray<NSString *> *types) {

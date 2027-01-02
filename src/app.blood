@@ -102,7 +102,8 @@ priv fn perform(mut c: Coordinator, h: tele_host.LiveHost, op: HostOp)
         .Inject(e) => h.input_inject(e)?,
         .CaptureInput { active, mask } => h.input_set_capture(active, mask)?,
         .Warp { x, y, visible } => h.cursor_warp(x, y, visible)?,
-        .ShowEdgeGlow { edge_mask, intensity } => h.ui_show_edge_glow(edge_mask, intensity)?,
+        .SetEdgeStyle(style) => h.ui_set_edge_style(style)?,
+        .ShowEdgeGlow { edge_mask, intensity, pos_norm, proximity } => h.ui_show_edge_indicator(edge_mask, intensity, pos_norm, proximity)?,
         .TransmitUltrasonic(samples) => { let _ = h.audio_ultrasonic_tx(samples)? },
         .WriteClipboard { id, seq, write } => {
             if write.op_gen != c.clipboard.inflight_op_gen() || !c.clipboard.has_inflight() {
@@ -159,7 +160,8 @@ priv fn simulate(mut c: Coordinator, mut h: tele_host.SimHost, op: HostOp)
         .Inject(e) => h.input_inject(e)?,
         .CaptureInput { active, mask } => h.input_set_capture(active, mask)?,
         .Warp { x, y, visible } => h.cursor_warp(x, y, visible)?,
-        .ShowEdgeGlow { edge_mask, intensity } => h.ui_show_edge_glow(edge_mask, intensity)?,
+        .SetEdgeStyle(style) => h.ui_set_edge_style(style)?,
+        .ShowEdgeGlow { edge_mask, intensity, pos_norm, proximity } => h.ui_show_edge_indicator(edge_mask, intensity, pos_norm, proximity)?,
         .TransmitUltrasonic(samples) => { let _ = h.audio_ultrasonic_tx(samples)? },
         .WriteClipboard { id, seq, write } => {
             if write.op_gen != c.clipboard.inflight_op_gen() || !c.clipboard.has_inflight() {
@@ -431,7 +433,10 @@ priv fn LiveDaemon.poll_host(mut d: LiveDaemon, now: u64) needs { tele_host.Host
                 if ev.kind == tele_host.TELE_IN_POINTER_MOTION || ev.kind == tele_host.TELE_IN_SCROLL ||
                     ev.kind == tele_host.TELE_IN_KEY || ev.kind == tele_host.TELE_IN_BUTTON { d.last_motion = now }
                 if ev.kind == tele_host.TELE_IN_POINTER_MOTION && ev.target_id == 0 && d.coord.owner is .RemoteControlling { .. } {
-                    d.ptr_pace.add(ev); i += 1; continue
+                    d.coord.settle.clear()
+                    d.ptr_pace.add(ev)
+                    i += 1
+                    continue
                 }
                 if d.ptr_pace.take_if(now, 0, true) is .Some(pe) { d.coord.on_local_input(pe) }
                 if d.coord.owner == .Local && d.mouse_buttons != 0 && now.saturating_sub(d.last_drag) >= 50000 {
@@ -573,11 +578,9 @@ priv fn LiveDaemon.drain_net(mut d: LiveDaemon, first_timeout_ms: u32)
 
 pub fn LiveDaemon.step(mut d: LiveDaemon, timeout_ms: u32) -> bool
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random, tele_host.HostFfi, tele_net.IrohFfi } {
-    if d.coord.owner is .RemoteControlling { .. } {
-        d.drain_net(0); d.poll_host(std.sys.Clock.now() / 1000); d.flush(); d.drain_net(timeout_ms)
-    } else {
-        d.drain_net(timeout_ms); d.poll_host(std.sys.Clock.now() / 1000)
-    }
+    d.drain_net(timeout_ms)
+    d.poll_host(std.sys.Clock.now() / 1000)
+    if d.coord.owner is .RemoteControlling { .. } { d.flush() }
     let now = std.sys.Clock.now() / 1000
     let stats_p: u64 = if d.coord.owner == .Local && d.coord.pending.is_none() { 3000000 } else { 1000000 }
     if now.saturating_sub(d.last_stats) >= stats_p { d.stats(now) }
@@ -593,8 +596,8 @@ pub fn LiveDaemon.run_until_quit(mut d: LiveDaemon) needs { std.sys.Clock, std.s
         let since = now_us.saturating_sub(d.last_motion)
         let wait: u32 = match d.coord.owner {
             .Local => if d.coord.config.role == "receive-only" { 150 } else if d.coord.has_online_peer() && since < 500000 { 4 } else if since < 3000000 { 33 } else { 66 },
-            .RemoteControlling { .. } => if since < 150000 || d.ptr_pace.pending { 4 } else { 14 },
-            .ReceivingRemote { .. } => if d.coord.smoother.needs_tick(now_us) { (d.coord.smoother.cadence_us / 1000).to_u32() } else if d.coord.has_active_bt_lane() && since < 200000 { 10 } else { 50 },
+            .RemoteControlling { .. } => d.coord.motion_wait_ms(now_us, since, d.ptr_pace.pending),
+            .ReceivingRemote { .. } => if d.coord.smoother.needs_tick(now_us) { d.coord.smoother.wait_ms(now_us) } else if d.coord.has_active_bt_lane() && since < 200000 { 10 } else { 50 },
         }
         if !d.step(wait) { break }
     }
@@ -611,13 +614,6 @@ pub fn LiveDaemon.shutdown(move d: LiveDaemon)
     let LiveDaemon { host, endpoint, .. } = move d
     host.close_quiet(); endpoint.close_quiet()
 }
-
-priv fn number(s: str) -> Option<i32> {
-    let .Some(n) = (try std.num.parse_i64(s)).ok() else { return .None }
-    if n < -2147483648 || n > 2147483647 { .None } else { .Some(n.to_i32()) }
-}
-
-priv fn success(ok: bool) -> str { if ok { "ok" } else { "error" } }
 
 pub fn LiveDaemon.command(mut d: LiveDaemon, cmd: str, now: u64) -> str
     needs { std.sys.Random, tele_net.IrohFfi } {
@@ -644,6 +640,7 @@ pub fn handle_command(mut c: Coordinator, cmd: str, now: u64) -> str {
     let n = args.len()
     if n == 0 { return "empty command" }
     let verb = args[0]
+    if verb == "edge-indicator" { return c.edge_command(args) }
     if verb == "role" {
         if n == 1 { return c.config.role.clone() }
         if n == 2 && c.set_role(args[1], now) { return "ok" }

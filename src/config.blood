@@ -30,6 +30,7 @@ pub fn arch_name() -> str {
 @derive(std.Json)
 pub struct AppConfig {
     pub role: str = "bidirectional"
+    pub edge_indicator_style: str = "bayer"
     pub device_name: str
     pub home_dir: str
     pub enable_ble: bool = true
@@ -109,7 +110,7 @@ pub fn decode_config_compat(text: str, home_override: Option<str>) -> AppConfig
         }
         w.end_object()
         let cfg = std.json.decode<AppConfig>(w.finish())?
-        if !is_valid_role(cfg.role) { fail CoreError.Config }
+        if !is_valid_role(cfg.role) || edge_style_id(cfg.edge_indicator_style).is_none() { fail CoreError.Config }
         cfg.home_dir = defaults.home_dir.clone()
         cfg
     } catch { _ => fail CoreError.Config }
@@ -192,4 +193,32 @@ priv fn ui_identity(mut w: std.json.Writer, id: tele_proto.PeerId) {
     w.field("id_lo", peer_id_lo(id))
     w.field("id_hi", peer_id_hi(id))
     w.field("peer_key", id.to_hex())
+}
+
+pub fn edge_style_id(name: str) -> Option<u32> {
+    match name {
+        "off" => .Some(0), "bayer" => .Some(1), "filament" => .Some(2),
+        "stipple" => .Some(3), "vernier" => .Some(4), "prism" => .Some(5),
+        _ => .None,
+    }
+}
+
+pub fn Coordinator.set_edge_style(mut c: Coordinator, style: u32) {
+    let names = ["off", "bayer", "filament", "stipple", "vernier", "prism"]
+    if style.to_u64() >= names.len() { return }
+    let name = names[style.to_u64()]
+    if c.config.edge_indicator_style == name { return }
+    c.config.edge_indicator_style = name.clone()
+    c.host_ops.push(.SetEdgeStyle(style))
+    c.fs_ops.push(.SaveConfig)
+    c.dirty = true
+}
+
+pub fn Coordinator.edge_command(mut c: Coordinator, args: Vec<str>) -> str {
+    if args.len() == 1 { return c.config.edge_indicator_style.clone() }
+    if args.len() == 2 && edge_style_id(args[1]) is .Some(style) {
+        c.set_edge_style(style)
+        return "ok"
+    }
+    "expected bayer, filament, stipple, vernier, prism or off"
 }

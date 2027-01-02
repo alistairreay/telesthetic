@@ -40,6 +40,7 @@ Strict capability isolation:
     3. File Drag-and-Drop (`STREAM_FILES`): chunked, paced, SHA-256-verified file/directory transfers (paced below KVM/video priority so input never jitters).
 - **Lag/Jitter Fighting:**
   - Continuous RTT, EWMA jitter, packet loss, and BLE RSSI telemetry per peer.
+  - Each peer in status JSON also reports the last 64 matched application heartbeat round trips over Iroh, including queueing time. `rtt_p50_ms` and `rtt_p95_ms` use nearest rank, `rtt_max_ms` is the window maximum, and `jitter_ms` is the mean absolute difference between successive RTTs. `rtt_samples` resets to zero on disconnect. These probes are separate from direct UDP `lan_rtt_us` and the cursor smoother’s packet timing.
   - When Wi-Fi stalls or switches APs, BLE maintains QUIC liveness and carries micro-input packets until direct IP recovers, preventing cursor freezes.
   - Automatic Away-from-Desk detection when BLE proximity drops below threshold and path migrates off LAN.
 

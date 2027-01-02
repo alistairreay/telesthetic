@@ -468,3 +468,38 @@ test "AWDL 75ms/500ms + 2% loss degraded-network benchmark: RAW vs MITIGATED" {
     assert exact_clicks == 20 && max_click_err == 0.0
     assert raw_final_err > 0.0 && mit_final_err == 0.0
 }
+
+test "first AWDL dwell coalesces six arrivals and converges in three 60Hz frames" {
+    let s = CursorSmoother.new()
+    s.set_refresh_mhz(60000)
+    for i in 0u64..5 {
+        let tx = 10000 + i * 10000
+        assert s.on_pointer_abs(100 + i.to_i32() * 8, 300, 1, tx, tx + 5000).is_some()
+    }
+    assert s.needs_tick(55001)
+    let last: i32 = 132
+    for i in 1u64..5 {
+        if s.tick_emit(55000 + 16000 * i) is .Some(ev) {
+            assert ev.x >= last && ev.x <= 167
+            last = ev.x
+        }
+    }
+    assert last > 132
+    for i in 0u64..6 {
+        let rx = 130000 + i * 250
+        assert s.on_pointer_abs(140 + i.to_i32() * 8, 300, 1, 60000 + i * 10000, rx).is_none()
+        assert s.tick_emit(rx).is_none()
+    }
+    assert s.last_burst_gap_us == 75000 && s.jitter_ema_us > 6000.0
+    for i in 1u64..4 {
+        let .Some(ev) = s.tick_emit(130000 + i * 16000) else {
+            assert false
+            return
+        }
+        assert ev.x > last && ev.x <= 180 && ev.x - last < 24
+        last = ev.x
+    }
+    assert last == 180
+    assert s.tick_emit(194000).is_none()
+    assert !s.needs_tick(194000)
+}

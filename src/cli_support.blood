@@ -146,19 +146,21 @@ pub fn status_cli(home: str, as_json: bool) -> str needs { std.sys.Fs, std.sys.E
 
 pub fn command_cli(home: str, cmd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if send_ctl_command(home, cmd, 1500) is .Some(reply) { return reply.clone() }
-    if cmd == "role" {
+    if cmd == "role" || cmd == "edge-indicator" {
         let .Ok(cfg) = try load_config(.Some(home.clone())) else { return "cannot load offline state" }
+        if cmd == "edge-indicator" { return cfg.edge_indicator_style.clone() }
         return cfg.role.clone()
     }
     let read = cmd == "layout show" || cmd == "away list"
-    if !read && !cmd.starts_with("role ") && !cmd.starts_with("menubar ") && !cmd.starts_with("layout snap ") && !cmd.starts_with("auto-position ") && !cmd.starts_with("revoke ") {
+    let preference = cmd.starts_with("role ") || cmd.starts_with("edge-indicator ")
+    if !read && !preference && !cmd.starts_with("menubar ") && !cmd.starts_with("layout snap ") && !cmd.starts_with("auto-position ") && !cmd.starts_with("revoke ") {
         return "daemon unavailable"
     }
     let .Ok(c) = try offline(home) else { return "cannot load offline state" }
     let result = handle_command(mut c, cmd, std.sys.Clock.now() / 1000)
     if read || result != "ok" { return result }
-    if (cmd.starts_with("role ") || cmd.starts_with("menubar ")) && (try save_config(c.config)).is_err() { return "cannot save config" }
-    if cmd.starts_with("role ") {
+    if (preference || cmd.starts_with("menubar ")) && (try save_config(c.config)).is_err() { return "cannot save config" }
+    if preference {
         if (try atomic_write("$home/state.json", c.build_ui_state_json())).is_err() { return "cannot save offline state" }
         return result
     }
@@ -303,3 +305,10 @@ pub fn collect_doctor_report() -> str needs { tele_host.HostFfi, tele_net.IrohFf
     w.end_object()
     w.finish()
 }
+
+priv fn number(s: str) -> Option<i32> {
+    let .Some(n) = (try std.num.parse_i64(s)).ok() else { return .None }
+    if n < -2147483648 || n > 2147483647 { .None } else { .Some(n.to_i32()) }
+}
+
+priv fn success(ok: bool) -> str { if ok { "ok" } else { "error" } }

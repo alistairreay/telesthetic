@@ -92,6 +92,7 @@ extern "C" {
 #define TELE_UI_ACT_SWITCH_ROLE   17u
 #define TELE_UI_ACT_FOCUS_PEER    18u
 #define TELE_UI_ACT_BT_PAIR       19u
+#define TELE_UI_ACT_EDGE_STYLE    20u
 
 /* Direct Bluetooth KVM transport constants (Option 1 Classic L2CAP + Option 2 20B BLE GATT) */
 #define TELE_BT_KVM_PSM_DEFAULT    0x1001u
@@ -291,6 +292,9 @@ int32_t  tele_host_dnd_begin_native_drag(uint32_t host, int32_t x, int32_t y, co
 
 /* --- Low-profile Native Tray / Menu Bar / Popover / Edge Glow --- */
 int32_t  tele_host_ui_update_state_json(uint32_t host, const uint8_t *json, size_t json_len);
+/* 0 off, 1 Bayer, 2 filament, 3 stipple, 4 vernier, 5 prism */
+int32_t  tele_host_ui_set_edge_style(uint32_t host, uint32_t style);
+int32_t  tele_host_ui_show_edge_indicator(uint32_t host, uint32_t edge_mask, float intensity, float pos_norm, float proximity);
 int32_t  tele_host_ui_show_edge_glow(uint32_t host, uint32_t edge_mask, float intensity);
 int32_t  tele_host_ui_poll_action(uint32_t host, TeleHostUiAction *out_action);
 int32_t  tele_host_ui_poll_text(uint32_t host, TeleHostUiAction *out_meta, uint8_t *out_utf8, size_t out_cap);

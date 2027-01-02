@@ -78,33 +78,33 @@ test "Retina and standard DPI transfer in both directions" {
     assert snap_peer_to_edge(mut c, "B", "A", .Right, 0)
     let path = route_chained_crossing(c, "A", 2879, 900, 9, 0, 1)
     assert path.len() == 1
-    assert path[0].target_y == 450 && path[0].carry_dx == 4
+    assert path[0].target_y == 540 && path[0].carry_dx == 4
     assert path[0].src_scale_milli == 2000 && path[0].dst_scale_milli == 1000
-    assert path[0].pos_norm_u16 == 27332
+    assert path[0].pos_norm_u16 == 32786
     assert (path[0].pos_norm_u16.to_i64() * 1079 + 32767) / 65535 == path[0].target_y.to_i64()
     let back = route_chained_crossing(c, "B", 0, 450, -5, 0, 1)
-    assert back[0].target_y == 900 && back[0].carry_dx == -8
+    assert back[0].target_y == 750 && back[0].carry_dx == -8
     assert back[0].target_x == 2879
-    assert detect_edge_crossing(c, "B", 0, 900, -1, 0) is .None
+    assert detect_edge_crossing(c, "B", 0, 900, -1, 0) is .Some(_)
     assert scale_motion_delta(-3, 2000, 1000) == -2
     assert scale_to_logical(-150, 1500) == -100
     assert logical_to_native(77, 0) == 77
     assert logical_to_native(2000000000, 2000) == std.i32.MAX
 }
 
-test "shared spans are half open and checked at the intersection" {
+test "partial contact maps the full edge at the motion intersection" {
     let c = pair(.Right, 40)
-    assert detect_edge_crossing(c, "A", 99, 39, 1, 0) is .None
+    assert detect_edge_crossing(c, "A", 99, 39, 1, 0) is .Some(_)
     assert detect_edge_crossing(c, "A", 99, 40, 1, 0) is .Some(_)
-    assert detect_edge_crossing(c, "B", 0, 40, -1, 0) is .None
+    assert detect_edge_crossing(c, "B", 0, 40, -1, 0) is .Some(_)
     let path = route_chained_crossing(c, "A", 90, 35, 20, 10, 1)
-    assert path[0].target_y == 0 && path[0].carry_dy == 5
-    assert path[0].pos_norm_u16 == 0
+    assert path[0].target_y == 40 && path[0].carry_dy == 5
+    assert path[0].pos_norm_u16 == 33182
     assert snap_peer_to_edge(mut c, "B", "A", .Top, -50)
-    assert detect_edge_crossing(c, "A", 50, 0, 0, -1) is .None
+    assert detect_edge_crossing(c, "A", 50, 0, 0, -1) is .Some(_)
     let top = route_chained_crossing(c, "A", 49, 0, 0, -1, 1)
     assert top.len() == 1
-    assert top[0].target_x == 99 && top[0].pos_norm_u16 == 65535
+    assert top[0].target_x == 49 && top[0].pos_norm_u16 == 32437
     assert detect_edge_crossing(c, "A", 49, 1, 0, -1) is .None
 }
 
@@ -262,12 +262,12 @@ test "Retina seams preserve odd pixels and both normalized endpoints" {
     let first = route_chained_crossing(c, "A", 99, 0, 1, 0, 1)
     assert first[0].target_y == 0 && first[0].pos_norm_u16 == 0
     assert snap_peer_to_edge(mut c, "B", "A", .Right, 10)
-    assert detect_edge_crossing(c, "A", 99, 19, 1, 0) is .None
+    assert detect_edge_crossing(c, "A", 99, 19, 1, 0) is .Some(_)
     let odd = route_chained_crossing(c, "A", 99, 21, 1, 0, 1)
-    assert odd[0].target_y == 1
+    assert odd[0].target_y == 21
 }
 
-test "multi-display logical Retina and 1x displays have zero phantom gap and 1:1 seams" {
+test "multi-display logical Retina and 1x displays have zero phantom gap and proportional seams" {
     let c = LayoutCanvas.new("mac")
     let mac = PeerNode {
         peer_key: "mac", name: "Mac", pos_x: 0, pos_y: 0,
@@ -296,13 +296,13 @@ test "multi-display logical Retina and 1x displays have zero phantom gap and 1:1
     assert hop is .Some(_)
     if hop is .Some(h) {
         assert h.to_peer == "ipad" && h.exit_edge == .Left && h.entry_edge == .Right
-        assert h.target_x == 1023 && h.target_y == 700 && h.carry_dx == -4
+        assert h.target_x == 1023 && h.target_y == 481 && h.carry_dx == -4
     }
     assert detect_edge_crossing(c, "mac", 1727, 400, 5, 0) is .None
     let back = detect_edge_crossing(c, "ipad", 1023, 700, 5, 0)
     assert back is .Some(_)
     if back is .Some(h) {
-        assert h.to_peer == "mac" && h.to_display_id == 1 && h.target_x == 0 && h.target_y == 700
+        assert h.to_peer == "mac" && h.to_display_id == 1 && h.target_x == 0 && h.target_y == 1019
     }
     // Snap iPad to the RIGHT of External (x=3648, y=-314) and cross at y=100 (414 pts below top of External).
     assert snap_peer_to_edge(mut c, "ipad", "mac", .Right, 0)
@@ -310,6 +310,90 @@ test "multi-display logical Retina and 1x displays have zero phantom gap and 1:1
     let right_hop = detect_edge_crossing(c, "mac", 3647, 100, 5, 0)
     assert right_hop is .Some(_)
     if right_hop is .Some(h) {
-        assert h.to_peer == "ipad" && h.target_x == 0 && h.target_y == 414 && h.carry_dx == 4
+        assert h.to_peer == "ipad" && h.target_x == 0 && h.target_y == 294 && h.carry_dx == 4
     }
+}
+
+test "every Mac and iPad edge pixel maps directly from the source fraction in both directions" {
+    let c = LayoutCanvas.new("mac")
+    assert upsert_peer(mut c, node("mac", DisplayRect { id: 1, x: 0, y: 0, width: 2560, height: 1440 }))
+    assert upsert_peer(mut c, node("pad", DisplayRect { id: 2, x: 0, y: 0, width: 1024, height: 768 }))
+    assert snap_peer_to_edge(mut c, "pad", "mac", .Left, 336)
+    assert local_barrier_edge_mask(c) == EDGE_MASK_LEFT
+    assert detect_edge_crossing(c, "mac", 2559, 0, 1, 0) is .None
+    for y in 0..1440 {
+        let .Some(h) = detect_edge_crossing(c, "mac", 0, y.to_i32(), -1, 0) else { assert false; return }
+        assert h.target_x == 1023 && h.target_y == (y.to_i32() * 767 + 719) / 1439
+        assert h.pos_norm_u16.to_i32() == (y.to_i32() * 65535 + 719) / 1439
+    }
+    for y in 0..768 {
+        let .Some(h) = detect_edge_crossing(c, "pad", 1023, y.to_i32(), 1, 0) else { assert false; return }
+        assert h.target_x == 0 && h.target_y == (y.to_i32() * 1439 + 383) / 767
+        assert h.pos_norm_u16.to_i32() == (y.to_i32() * 65535 + 383) / 767
+    }
+}
+
+test "two separated neighbors in reverse order partition every pixel including the gap" {
+    let c = LayoutCanvas.new("A")
+    assert upsert_peer(mut c, node("A", screen(1)))
+    let d = screen(2)
+    d.height = 20
+    assert upsert_peer(mut c, node("lower", d))
+    assert upsert_peer(mut c, node("upper", d))
+    assert snap_peer_to_edge(mut c, "lower", "A", .Right, 60)
+    assert snap_peer_to_edge(mut c, "upper", "A", .Right, 0)
+    for i in 0..80 {
+        let y = i.to_i32()
+        let .Some(h) = detect_edge_crossing(c, "A", 99, y, 1, 0) else { assert false; return }
+        assert h.to_peer == (if y < 40 { "upper" } else { "lower" })
+        assert h.target_y == ((y % 40) * 19 + 19) / 39
+        assert h.pos_norm_u16.to_i32() == ((y % 40) * 65535 + 19) / 39
+    }
+}
+
+test "top and bottom scale across unequal widths even with one pixel of contact" {
+    let c = pair(.Top, 0)
+    let d = screen(2)
+    d.width = 31
+    assert set_peer_displays(mut c, "B", [d])
+    assert snap_peer_to_edge(mut c, "B", "A", .Top, 99)
+    for i in 0..100 {
+        let x = i.to_i32()
+        let .Some(h) = detect_edge_crossing(c, "A", x, 0, 0, -1) else { assert false; return }
+        assert h.target_y == 79 && h.target_x == (x * 30 + 49) / 99
+        assert h.pos_norm_u16.to_i32() == (x * 65535 + 49) / 99
+    }
+    let .Some(back) = detect_edge_crossing(c, "B", 15, 79, 0, 1) else { assert false; return }
+    assert back.target_x == 50 && back.target_y == 0 && back.pos_norm_u16 == 32768
+    assert snap_peer_to_edge(mut c, "B", "A", .Top, 100)
+    assert local_barrier_edge_mask(c) == 0
+    assert detect_edge_crossing(c, "A", 99, 0, 0, -1) is .None
+}
+
+test "Retina partitions keep fractional boundaries and break identical centers by peer then display" {
+    let c = LayoutCanvas.new("A")
+    let src = screen(1)
+    src.height = 160
+    src.scale_milli = 2000
+    assert upsert_peer(mut c, node("A", src))
+    let d = screen(3)
+    d.height = 20
+    assert upsert_peer(mut c, node("C", d))
+    assert upsert_peer(mut c, node("B", d))
+    assert snap_peer_to_edge(mut c, "C", "A", .Right, 61)
+    assert snap_peer_to_edge(mut c, "B", "A", .Right, 0)
+    let upper = route_chained_crossing(c, "A", 99, 80, 1, 0, 1)
+    let lower = route_chained_crossing(c, "A", 99, 81, 1, 0, 1)
+    assert upper[0].to_peer == "B" && upper[0].pos_norm_u16 == 65535
+    assert lower[0].to_peer == "C" && lower[0].pos_norm_u16 == 0
+    assert snap_peer_to_edge(mut c, "C", "A", .Right, 0)
+    let first = route_chained_crossing(c, "A", 99, 0, 1, 0, 1)
+    assert first[0].to_peer == "B"
+    let second = DisplayRect { id: 2, x: 0, y: 0, width: 100, height: 20 }
+    assert set_peer_displays(mut c, "B", [d, second])
+    let tied = route_chained_crossing(c, "A", 99, 0, 1, 0, 1)
+    assert tied[0].to_display_id == 2
+    assert set_manual_position(mut c, "C", -101, 0, true)
+    assert local_edge_to(c, "C") == .Some(.Left)
+    assert local_barrier_edge_mask(c) == EDGE_MASK_RIGHT
 }

@@ -408,6 +408,32 @@ priv fn contact(a: LogicalBounds, b: LogicalBounds) -> Option<Edge> {
     .None
 }
 
+pub fn local_edge_to(c: LayoutCanvas, peer_key: str) -> Option<Edge> {
+    let .Some(local) = lookup(c, c.local_peer_key) else { return .None }
+    let .Some(other) = lookup(c, peer_key) else { return .None }
+    for d in local.displays {
+        let a = display_bounds(d, local.pos_x, local.pos_y)
+        for dst in other.displays {
+            if contact(a, display_bounds(dst, other.pos_x, other.pos_y)) is .Some(edge) {
+                return .Some(edge)
+            }
+        }
+    }
+    // Manual focus also works across a gap. Prefer a separating axis,
+    // then use the dominant center displacement for diagonal placements.
+    let a = canvas_bounds(local)
+    let b = canvas_bounds(other)
+    if a.is_empty() || b.is_empty() { return .None }
+    let dx = b.min_x.to_i64() + b.max_x.to_i64() - a.min_x.to_i64() - a.max_x.to_i64()
+    let dy = b.min_y.to_i64() + b.max_y.to_i64() - a.min_y.to_i64() - a.max_y.to_i64()
+    let overlap_x = overlaps(a.min_x, a.max_x, b.min_x, b.max_x)
+    let overlap_y = overlaps(a.min_y, a.max_y, b.min_y, b.max_y)
+    if (overlap_x && !overlap_y) || (overlap_x == overlap_y && dy.abs() > dx.abs()) {
+        return .Some(if dy < 0 { Edge.Top } else { Edge.Bottom })
+    }
+    .Some(if dx < 0 { Edge.Left } else { Edge.Right })
+}
+
 pub fn barrier_edge_mask(c: LayoutCanvas, peer_key: str) -> u8 {
     let .Some(n) = lookup(c, peer_key) else { return EDGE_MASK_NONE }
     if !is_on_desk(n) { return EDGE_MASK_NONE }

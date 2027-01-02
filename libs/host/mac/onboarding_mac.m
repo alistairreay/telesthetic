@@ -147,7 +147,7 @@ static TeleHostUiAction peerAction(NSDictionary *peer, uint32_t kind) {
     NSScrollView *_list;
     NSArray *_peers;
     NSSwitch *_toggle, *_menuSwitch;
-    NSPopUpButton *_rolePopup;
+    NSPopUpButton *_rolePopup, *_edgePopup;
     TelePositionPreview *_preview;
     TeleHostUiAction _confirmation;
 }
@@ -399,24 +399,35 @@ static TeleHostUiAction peerAction(NSDictionary *peer, uint32_t kind) {
     [prefs addSubview:_toggle];
 
     divider(prefs, 16, 99, 492);
-    label(prefs, NSMakeRect(16, 73, 280, 18), @"Device Role", 13, NSFontWeightMedium);
-    label(prefs, NSMakeRect(16, 57, 310, 15), @"Control other displays, receive control, or both", 11, NSFontWeightRegular).textColor = NSColor.secondaryLabelColor;
-    _rolePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(374, 62, 136, 24) pullsDown:NO];
+    label(prefs, NSMakeRect(16, 74, 280, 18), @"Device Role", 13, NSFontWeightMedium);
+    _rolePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(346, 71, 164, 24) pullsDown:NO];
     _rolePopup.controlSize = NSControlSizeSmall; _rolePopup.font = [NSFont systemFontOfSize:11.5];
     [_rolePopup addItemsWithTitles:@[ @"Both", @"Receive Only", @"Control Only" ]];
     _rolePopup.accessibilityLabel = @"Device Role"; _rolePopup.target = self; _rolePopup.action = @selector(changeRole:);
     [prefs addSubview:_rolePopup];
 
-    divider(prefs, 16, 49, 492);
-    label(prefs, NSMakeRect(16, 25, 340, 18), @"Show Menu Bar Icon", 13, NSFontWeightMedium);
-    label(prefs, NSMakeRect(16, 9, 390, 15), @"Turn off to run silently in the background", 11, NSFontWeightRegular).textColor = NSColor.secondaryLabelColor;
-    _menuSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(468, 14, 40, 22)];
+    divider(prefs, 16, 67, 492);
+    label(prefs, NSMakeRect(16, 42, 280, 18), @"Edge Indicator", 13, NSFontWeightMedium);
+    _edgePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(346, 39, 164, 24) pullsDown:NO];
+    _edgePopup.controlSize = NSControlSizeSmall; _edgePopup.font = _rolePopup.font;
+    [_edgePopup addItemsWithTitles:@[@"Bayer Tide", @"Precision Filament", @"Stipple Loom", @"Bezel Vernier", @"Prism Grain", @"Off"]];
+    _edgePopup.accessibilityLabel = @"Edge Indicator"; _edgePopup.target = self; _edgePopup.action = @selector(changeEdge:);
+    [prefs addSubview:_edgePopup];
+    divider(prefs, 16, 35, 492);
+    label(prefs, NSMakeRect(16, 9, 340, 18), @"Show Menu Bar Icon", 13, NSFontWeightMedium);
+    _menuSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(468, 7, 40, 22)];
+    _menuSwitch.toolTip = @"Turn off to run silently in the background";
     _menuSwitch.controlSize = NSControlSizeSmall; _menuSwitch.accessibilityLabel = @"Show Menu Bar Icon";
     _menuSwitch.target = self; _menuSwitch.action = @selector(toggleMenu:);
     [prefs addSubview:_menuSwitch];
 }
 
 - (void)togglePosition:(NSSwitch *)s { _autoChanged = YES; _preview.enabled = s.state == NSControlStateValueOn; }
+- (void)changeEdge:(NSPopUpButton *)s {
+    if (!_host || s.indexOfSelectedItem < 0) return;
+    TeleHostUiAction a = {.kind = TELE_UI_ACT_EDGE_STYLE, .flags = (uint32_t)(s.indexOfSelectedItem + 1) % 6};
+    tele_mac_ui_push_action(_host, &a);
+}
 - (void)changeRole:(NSPopUpButton *)s {
     if (!_host) return;
     NSInteger idx = s.indexOfSelectedItem;
@@ -556,6 +567,8 @@ static TeleHostUiAction peerAction(NSDictionary *peer, uint32_t kind) {
     _preview.enabled = _toggle.state == NSControlStateValueOn;
     if (menu && menu.boolValue == (_menuSwitch.state == NSControlStateValueOn)) _menuChanged = NO;
     if (!_menuChanged) _menuSwitch.state = (!menu || menu.boolValue) ? NSControlStateValueOn : NSControlStateValueOff;
+    NSUInteger style = [@[@"bayer", @"filament", @"stipple", @"vernier", @"prism", @"off"] indexOfObject:text(_state[@"edge_indicator_style"], @"bayer")];
+    [_edgePopup selectItemAtIndex:style == NSNotFound ? 0 : (NSInteger)style];
     uint32_t roleFlags = [self.class roleFlags:_state[@"role"]];
     if (_rolePopup.indexOfSelectedItem != (NSInteger)roleFlags) [_rolePopup selectItemAtIndex:(NSInteger)roleFlags];
     [self footer];

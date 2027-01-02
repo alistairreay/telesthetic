@@ -163,8 +163,11 @@ typedef struct TeleLinuxHost {
     void *bt;
     char *state_json;
     size_t state_json_len, state_json_cap;
-    uint32_t glow_edge_mask;
+    struct EdgeWorker *edge_worker;
+    uint32_t glow_edge_mask, edge_style;
     float glow_intensity;
+    float glow_pos_norm;
+    float glow_proximity;
     int pump_timer_fd;
     TeleHostUiAction action_ring[64];
     size_t action_head, action_tail, action_count;
@@ -248,6 +251,7 @@ typedef struct {
     void (*disconnect)(WDisplay *);
     void (*destroy)(WProxy *);
     int configured, closed, screencopy;
+    uint32_t layer_shell;
     TeleLinuxViewer *viewer;
 } TeleWayland;
 
@@ -290,6 +294,7 @@ static inline int tele_wl_dispatch(const void *context, void *proxy, uint32_t op
         const char *name = args[1].s;
         const WInterface *type = NULL;
         WProxy **slot = NULL;
+        if (!strcmp(name, "zwlr_layer_shell_v1")) w->layer_shell = args[0].u;
         if (!strcmp(name, "zwlr_screencopy_manager_v1")) w->screencopy = 1;
         if (!strcmp(name, "wl_compositor")) {
             type = w->compositor_type;
@@ -379,7 +384,7 @@ fail:
 
 /* The compositor retains the backing store after buffer destruction.
  * Never reuse its pages while the compositor may still be reading them. */
-static inline int tele_wl_paint(TeleLinuxViewer *v) {
+static inline int tele_wl_paint_format(TeleLinuxViewer *v, unsigned format) {
     TeleWayland *w = v->wl_window;
     if (w->closed) return 0;
     int fd = memfd_create("telesthetic", MFD_CLOEXEC);
@@ -406,7 +411,7 @@ static inline int tele_wl_paint(TeleLinuxViewer *v) {
             WProxy *pool = w->send(w->shm, 0, w->pool_type, 1, 0, NULL, fd, bytes);
             if (pool) {
                 WProxy *buffer = w->send(pool, 0, w->buffer_type, 1, 0, NULL, 0,
-                                         width, height, width*4, 1u);
+                                         width, height, width*4, format);
                 w->send(pool, 1, NULL, 1, 1);
                 if (buffer) {
                     w->send(w->surface, 1, NULL, 1, 0, buffer, 0, 0);
@@ -420,6 +425,10 @@ static inline int tele_wl_paint(TeleLinuxViewer *v) {
     }
     close(fd);
     return ok;
+}
+
+static inline int tele_wl_paint(TeleLinuxViewer *v) {
+    return tele_wl_paint_format(v, 1); // XRGB8888
 }
 
 typedef struct {

@@ -60,6 +60,7 @@ pub const TELE_UI_ACT_TOGGLE_MENUBAR: u32 = 16
 pub const TELE_UI_ACT_SWITCH_ROLE: u32 = 17
 pub const TELE_UI_ACT_FOCUS_PEER: u32 = 18
 pub const TELE_UI_ACT_BT_PAIR: u32 = 19
+pub const TELE_UI_ACT_EDGE_STYLE: u32 = 20
 
 pub const TELE_BT_KVM_PSM_DEFAULT: u16 = 4097
 pub const TELE_BT_LANE_NONE: u8 = 0
@@ -258,6 +259,8 @@ pub shareable extern service HostFfi {
     fn dnd_active_files(host: u32, mut out_paths_nul_sep: [u8]) -> i32 = "tele_host_dnd_active_files"
     fn dnd_begin_native_drag(host: u32, x: i32, y: i32, paths_nul_sep: [u8]) -> i32 = "tele_host_dnd_begin_native_drag"
     fn ui_update_state_json(host: u32, json: [u8]) -> i32 = "tele_host_ui_update_state_json"
+    fn ui_set_edge_style(host: u32, style: u32) -> i32 = "tele_host_ui_set_edge_style"
+    fn ui_show_edge_indicator(host: u32, edge_mask: u32, intensity: f32, pos_norm: f32, proximity: f32) -> i32 = "tele_host_ui_show_edge_indicator"
     fn ui_show_edge_glow(host: u32, edge_mask: u32, intensity: f32) -> i32 = "tele_host_ui_show_edge_glow"
     fn ui_poll_action(host: u32, mut out_action: TeleHostUiAction) -> i32 = "tele_host_ui_poll_action"
     fn ui_poll_text(host: u32, mut out_meta: TeleHostUiAction, mut out_utf8: [u8]) -> i32 = "tele_host_ui_poll_text"
