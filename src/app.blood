@@ -102,7 +102,7 @@ priv fn perform(mut c: Coordinator, h: tele_host.LiveHost, op: HostOp)
         .Inject(e) => h.input_inject(e)?,
         .CaptureInput { active, mask } => h.input_set_capture(active, mask)?,
         .Warp { x, y, visible } => h.cursor_warp(x, y, visible)?,
-        .ShowEdgeGlow { edge_mask, intensity } => h.ui_show_edge_glow(edge_mask, intensity)?,
+        .ShowEdgeGlow { edge_mask, intensity, pos_norm, proximity } => h.ui_show_edge_indicator(edge_mask, intensity, pos_norm, proximity)?,
         .TransmitUltrasonic(samples) => { let _ = h.audio_ultrasonic_tx(samples)? },
         .WriteClipboard { id, seq, write } => {
             if write.op_gen != c.clipboard.inflight_op_gen() || !c.clipboard.has_inflight() {
@@ -159,7 +159,7 @@ priv fn simulate(mut c: Coordinator, mut h: tele_host.SimHost, op: HostOp)
         .Inject(e) => h.input_inject(e)?,
         .CaptureInput { active, mask } => h.input_set_capture(active, mask)?,
         .Warp { x, y, visible } => h.cursor_warp(x, y, visible)?,
-        .ShowEdgeGlow { edge_mask, intensity } => h.ui_show_edge_glow(edge_mask, intensity)?,
+        .ShowEdgeGlow { edge_mask, intensity, pos_norm, proximity } => h.ui_show_edge_indicator(edge_mask, intensity, pos_norm, proximity)?,
         .TransmitUltrasonic(samples) => { let _ = h.audio_ultrasonic_tx(samples)? },
         .WriteClipboard { id, seq, write } => {
             if write.op_gen != c.clipboard.inflight_op_gen() || !c.clipboard.has_inflight() {

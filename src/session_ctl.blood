@@ -228,7 +228,7 @@ pub fn Coordinator.reclaim_inner(mut c: Coordinator, notify: bool, cursor: Recla
         c.cy = c.local_y
         c.host_ops.push(.Warp { x: c.local_x, y: c.local_y, visible: true })
     }
-    c.host_ops.push(.ShowEdgeGlow { edge_mask: 0, intensity: 0.0 })
+    c.emit_indicator(0, 0.5, 0.0)
 }
 
 pub fn Coordinator.check_remote_liveness(mut c: Coordinator, now: u64) {
@@ -255,6 +255,46 @@ pub fn Coordinator.check_remote_liveness(mut c: Coordinator, now: u64) {
         c.remote_probe_us = now
         c.send(peer_id, .Heartbeat { tx_us: now, echo_us: 0, ble_rssi_dbm: -127, path_mask: 0 }, now)
     }
+}
+
+priv fn Coordinator.emit_indicator(mut c: Coordinator, mask: u32, pos: f32, proximity: f32) {
+    c.remote_edge_mask = mask
+    c.last_pos_norm = pos
+    c.last_proximity = proximity
+    c.host_ops.push(.ShowEdgeGlow { edge_mask: mask, intensity: if mask == 0 { 0.0 } else { 0.28 },
+        pos_norm: pos, proximity: proximity })
+}
+
+pub fn Coordinator.update_indicator(mut c: Coordinator, key: str, mask: u32, entry: Option<f32>) {
+    if mask == 0 { return }
+    let pos: f32 = 0.5
+    let proximity: f32 = 0.0
+    for n in c.layout.peers {
+        if n.peer_key != key { continue }
+        for d in n.displays {
+            if !d.contains_native(c.cx, c.cy) { continue }
+            let x = c.cx.to_i64() - d.x.to_i64()
+            let y = c.cy.to_i64() - d.y.to_i64()
+            let width = d.width.to_i64() - 1
+            let height = d.height.to_i64() - 1
+            let side = mask == tele_layout.EDGE_MASK_LEFT.to_u32() || mask == tele_layout.EDGE_MASK_RIGHT.to_u32()
+            let along = if side { height } else { width }
+            if along > 0 { pos = (if side { y } else { x }).to_f32() / along.to_f32() }
+            // The local exit faces the opposite side of the remote display.
+            let span = if side { width } else { height }
+            let offset = if side { x } else { y }
+            let reverse = mask == tele_layout.EDGE_MASK_LEFT.to_u32() || mask == tele_layout.EDGE_MASK_TOP.to_u32()
+            let distance = if reverse { span - offset } else { offset }
+            let ratio = distance.to_f32() / std.num.max<i64>(1, span).to_f32()
+            if ratio < 0.35 { proximity = 1.0 - ratio / 0.35 }
+            break
+        }
+        break
+    }
+    if entry is .Some(value) { pos = value }
+    if entry is .None && mask == c.remote_edge_mask &&
+        std.f32.abs(pos - c.last_pos_norm) < 0.002 && std.f32.abs(proximity - c.last_proximity) < 0.02 { return }
+    c.emit_indicator(mask, pos, proximity)
 }
 
 pub fn Coordinator.cursor_display_id(c: Coordinator, key: str) -> u32 {
@@ -353,12 +393,13 @@ pub fn Coordinator.focus_peer(mut c: Coordinator, query: str, now: u64) -> Resul
     c.remote_probe_us = 0
     c.last_cross_us = now
     c.host_ops.push(.Warp { x: c.local_x, y: c.local_y, visible: false })
-    c.control(id, .KvmEnter { edge: tele_proto.EDGE_RIGHT, pos_norm_u16: 32768,
+    let edge = tele_layout.local_edge_to(c.layout, id.to_hex()) ?? tele_layout.Edge.Right
+    c.control(id, .KvmEnter { edge: edge.opposite().to_u8(), pos_norm_u16: 32768,
         active_drag_window: 0, active_drag_files: false })
     c.send(id, .PointerAbs { x: c.cx, y: c.cy, display_id: target_display }, now)
     c.settle.on_send(now, target_display)
     c.capture()
-    c.host_ops.push(.ShowEdgeGlow { edge_mask: tele_layout.Edge.Right.bit().to_u32(), intensity: 0.24 })
+    c.update_indicator(id.to_hex(), edge.bit().to_u32(), .None)
     c.catch_up(id)
     c.dirty = true
     .Ok(name)

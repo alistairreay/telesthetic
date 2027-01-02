@@ -20,7 +20,7 @@ pub enum HostOp {
     ReleaseAllInput, Inject(tele_host.TeleHostInputEvent),
     CaptureInput { active: bool, mask: i32 },
     Warp { x: i32, y: i32, visible: bool },
-    ShowEdgeGlow { edge_mask: u32, intensity: f32 },
+    ShowEdgeGlow { edge_mask: u32, intensity: f32, pos_norm: f32, proximity: f32 },
     TransmitUltrasonic(Vec<f32>),
     WriteClipboard { id: tele_proto.PeerId, seq: u64, write: tele_share.OsClipboardWrite },
     BeginNativeFileDrag(Vec<str>),
@@ -82,6 +82,9 @@ pub struct Coordinator {
     priv cy: i32 = 0
     priv local_x: i32 = 0
     priv local_y: i32 = 0
+    pub remote_edge_mask: u32 = 0
+    priv last_pos_norm: f32 = 0.5
+    priv last_proximity: f32 = 0.0
     priv remote_seen_us: u64 = 0
     priv remote_probe_us: u64 = 0
     priv last_cross_us: u64 = 0
@@ -360,7 +363,7 @@ priv fn Coordinator.cross(mut c: Coordinator, hop: tele_layout.EdgeCrossing, now
     c.dirty = true
     c.host_ops.push(.Warp { x: c.local_x, y: c.local_y, visible: false })
     c.capture()
-    c.host_ops.push(.ShowEdgeGlow { edge_mask: hop.exit_edge.bit().to_u32(), intensity: 0.24 })
+    c.update_indicator(hop.to_peer, hop.exit_edge.bit().to_u32(), .Some(hop.pos_norm_u16.to_f32() / 65535.0))
     let window = c.start_window(id, hop.exit_edge, now)
     let files = if c.trust.lookup(id) is .Some(peer) {
         peer.allow_files && c.config.file_dnd_enabled && c.drag_files.len() > 0
@@ -402,8 +405,15 @@ pub fn Coordinator.on_local_input(mut c: Coordinator, e: tele_host.TeleHostInput
             if hops.len() > 0 { c.cross(hops[hops.len() - 1], e.timestamp_us) }
             return
         }
+        let old_x = c.cx
+        let old_y = c.cy
         c.move_cursor(key, e.dx, e.dy)
-        if c.owner == .Local { c.local_x = c.cx; c.local_y = c.cy }
+        if c.owner == .Local {
+            c.local_x = c.cx
+            c.local_y = c.cy
+        } else if c.cx != old_x || c.cy != old_y {
+            c.update_indicator(key, c.remote_edge_mask, .None)
+        }
         if e.kind == tele_host.TELE_IN_POINTER_MOTION {
             if c.owner is .RemoteControlling { peer_id } {
                 let disp = c.cursor_display_id(key)

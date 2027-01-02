@@ -91,19 +91,32 @@ priv fn last_pixel(start: i32, size: u32) -> i32 {
     narrow(start.to_i64() + size.to_i64() - 1)
 }
 
+priv struct Neighbor {
+    priv key: str,
+    priv display: DisplayRect,
+    priv lo: i32,
+    priv center2: i64,
+}
+
+// Keep twice the center until the split, then convert the shared canvas
+// boundary to a native pixel index relative to the source display.
+priv fn split_pixel(left: Neighbor, right: Neighbor, start: i32, dpi: i64, length: i64) -> i64 {
+    let quarter_pixels = left.center2 + right.center2 - 4 * start.to_i64()
+    if quarter_pixels <= 0 { return 0 }
+    // Bound before multiplying, then ceil to the first pixel of the next slice.
+    if quarter_pixels > length * 4000 / dpi { return length }
+    (quarter_pixels * dpi + 3999) / 4000
+}
+
 priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> Option<EdgeCrossing> {
     let a = display_bounds(src, n.pos_x, n.pos_y)
     if a.is_empty() { return .None }
     let side = hit.edge is .Left | .Right
+    let length = if side { src.height.to_i64() } else { src.width.to_i64() }
     let offset = if side { hit.y.to_i64() - src.y.to_i64() } else { hit.x.to_i64() - src.x.to_i64() }
+    let pixel = std.num.clamp<i64>(offset, 0, length - 1)
     let start = if side { a.min_y } else { a.min_x }
-    let end = if side { a.max_y } else { a.max_x }
-    // Keep sub-logical pixels until conversion to destination pixels. Floor
-    // only for the half-open overlap test, so 39.5 stays below a seam at 40.
-    let dpi = scale(src.coord_scale_milli())
-    let whole = offset * 1000 / dpi
-    let along = std.num.min(end - 1, narrow(start.to_i64() + whole))
-    let fraction = (offset * 1000 % dpi).to_u64()
+    let neighbors = Vec.new<Neighbor>()
     for other in c.peers {
         if other.peer_key == n.peer_key || !is_on_desk(other) { continue }
         for dst in other.displays {
@@ -111,36 +124,52 @@ priv fn transfer(c: LayoutCanvas, n: PeerNode, src: DisplayRect, hit: Exit) -> O
             if contact(a, b) != .Some(hit.edge) { continue }
             let lo = if side { b.min_y } else { b.min_x }
             let hi = if side { b.max_y } else { b.max_x }
-            if along < lo || along >= hi { continue }
-            let dst_dpi = scale(dst.coord_scale_milli())
-            let extra = fraction * dst_dpi.to_u64() / dpi.to_u64()
-            let tangent = rounded((along - lo).to_i64() * dst_dpi + extra.to_i64(), 1000)
-            let right = last_pixel(dst.x, dst.width)
-            let bottom = last_pixel(dst.y, dst.height)
-            let x = match hit.edge {
-                .Left => right,
-                .Right => dst.x,
-                _ => std.num.min(right, dst.x.saturating_add(tangent)),
-            }
-            let y = match hit.edge {
-                .Top => bottom,
-                .Bottom => dst.y,
-                _ => std.num.min(bottom, dst.y.saturating_add(tangent)),
-            }
-            // KvmEnter maps the normalized position directly onto the entry display.
-            let dst_offset = if side { y.to_i64() - dst.y.to_i64() } else { x.to_i64() - dst.x.to_i64() }
-            let dst_len = if side { dst.height.to_i64() } else { dst.width.to_i64() }
-            let norm = rounded(dst_offset * 65535, std.num.max<i64>(1, dst_len - 1))
-            return .Some(EdgeCrossing {
-                from_peer: n.peer_key.clone(), to_peer: other.peer_key.clone(),
-                exit_edge: hit.edge, entry_edge: hit.edge.opposite(),
-                to_display_id: dst.id, target_x: x, target_y: y,
-                pos_norm_u16: norm.to_u16(),
-                carry_dx: scale_motion_delta(hit.dx, src.coord_scale_milli(), dst.coord_scale_milli()),
-                carry_dy: scale_motion_delta(hit.dy, src.coord_scale_milli(), dst.coord_scale_milli()),
-                src_scale_milli: src.effective_scale_milli(), dst_scale_milli: dst.effective_scale_milli(),
-            })
+            neighbors.push(Neighbor { key: other.peer_key.clone(), display: dst, lo: lo, center2: lo.to_i64() + hi.to_i64() })
         }
+    }
+    neighbors.sort_by { a, b =>
+        if a.center2 != b.center2 { a.center2.cmp(b.center2) }
+        else if a.lo != b.lo { a.lo.cmp(b.lo) }
+        else if a.key != b.key { a.key.cmp(b.key) }
+        else { a.display.id.cmp(b.display.id) }
+    }
+    let low: i64 = 0
+    for i in 0..neighbors.len() {
+        let current = neighbors[i]
+        let high = if i + 1 == neighbors.len() { length } else {
+            split_pixel(current, neighbors[i + 1], start, scale(src.coord_scale_milli()), length)
+        }
+        if pixel >= high {
+            low = high
+            continue
+        }
+        let dst = current.display
+        let span = std.num.max<i64>(1, high - low - 1)
+        let norm = rounded((pixel - low) * 65535, span)
+        let dst_len = if side { dst.height } else { dst.width }
+        let product = (pixel - low).to_u64() * (dst_len - 1).to_u64()
+        let tangent = ((product + span.to_u64() / 2) / span.to_u64()).to_i64()
+        let right = last_pixel(dst.x, dst.width)
+        let bottom = last_pixel(dst.y, dst.height)
+        let x = match hit.edge {
+            .Left => right,
+            .Right => dst.x,
+            _ => narrow(dst.x.to_i64() + tangent),
+        }
+        let y = match hit.edge {
+            .Top => bottom,
+            .Bottom => dst.y,
+            _ => narrow(dst.y.to_i64() + tangent),
+        }
+        return .Some(EdgeCrossing {
+            from_peer: n.peer_key.clone(), to_peer: current.key.clone(),
+            exit_edge: hit.edge, entry_edge: hit.edge.opposite(),
+            to_display_id: dst.id, target_x: x, target_y: y,
+            pos_norm_u16: norm.to_u16(),
+            carry_dx: scale_motion_delta(hit.dx, src.coord_scale_milli(), dst.coord_scale_milli()),
+            carry_dy: scale_motion_delta(hit.dy, src.coord_scale_milli(), dst.coord_scale_milli()),
+            src_scale_milli: src.effective_scale_milli(), dst_scale_milli: dst.effective_scale_milli(),
+        })
     }
     .None
 }

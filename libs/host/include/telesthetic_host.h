@@ -291,6 +291,7 @@ int32_t  tele_host_dnd_begin_native_drag(uint32_t host, int32_t x, int32_t y, co
 
 /* --- Low-profile Native Tray / Menu Bar / Popover / Edge Glow --- */
 int32_t  tele_host_ui_update_state_json(uint32_t host, const uint8_t *json, size_t json_len);
+int32_t  tele_host_ui_show_edge_indicator(uint32_t host, uint32_t edge_mask, float intensity, float pos_norm, float proximity);
 int32_t  tele_host_ui_show_edge_glow(uint32_t host, uint32_t edge_mask, float intensity);
 int32_t  tele_host_ui_poll_action(uint32_t host, TeleHostUiAction *out_action);
 int32_t  tele_host_ui_poll_text(uint32_t host, TeleHostUiAction *out_meta, uint8_t *out_utf8, size_t out_cap);

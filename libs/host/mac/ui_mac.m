@@ -661,7 +661,8 @@ int32_t tele_host_ui_update_state_json(uint32_t handle, const uint8_t *json, siz
     }
 }
 
-static void glow(TeleTray *tray, unsigned edges, float intensity) {
+static void glow(TeleTray *tray, unsigned edges, float intensity, float pos_norm, float proximity) {
+    (void)pos_norm; (void)proximity; // The placeholder gradient is uniform along the edge.
     NSRect r = NSScreen.screens.firstObject.frame;
     if (NSIsEmptyRect(r)) edges = 0;
     NSRect strips[] = {NSMakeRect(NSMinX(r), NSMinY(r), 18, NSHeight(r)), NSMakeRect(NSMaxX(r) - 18, NSMinY(r), 18, NSHeight(r)),
@@ -706,26 +707,25 @@ static void glow(TeleTray *tray, unsigned edges, float intensity) {
 }
 
 int32_t tele_host_ui_show_edge_glow(uint32_t handle, uint32_t edges, float intensity) {
-    TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);
-    if (!isfinite(intensity)) return TELE_HOST_ERR_ARG;
-    intensity = fminf(1, fmaxf(0, intensity)); edges = intensity > 0 ? edges & 15 : 0;
-    os_unfair_lock_lock(&h->lock); h->ui.edges = edges; h->ui.intensity = edges ? intensity : 0; os_unfair_lock_unlock(&h->lock);
-    if (!h->headless)
-        tele_mac_main(^{
-            os_unfair_lock_lock(&h->lock); unsigned cur = h->ui.edges; float str = h->ui.intensity; os_unfair_lock_unlock(&h->lock);
-            glow(h->ui.controller, cur, str);
-        });
-    return TELE_HOST_OK;
+    return tele_host_ui_show_edge_indicator(handle, edges, intensity, .5f, 0);
 }
 
-int32_t tele_host_ui_poll_action(uint32_t handle, TeleHostUiAction *out) {
+int32_t tele_host_ui_show_edge_indicator(uint32_t handle, uint32_t edges, float intensity, float pos_norm, float proximity) {
     TELE_HOST_PIN(handle, TELE_HOST_ERR_ARG);
-    if (!out) return TELE_HOST_ERR_ARG;
+    if (!isfinite(intensity) || !isfinite(pos_norm) || !isfinite(proximity)) return TELE_HOST_ERR_ARG;
+    intensity = fminf(1, fmaxf(0, intensity)); edges = intensity > 0 ? edges & 15 : 0;
     os_unfair_lock_lock(&h->lock);
-    int found = h->ui.count != 0; *out = (TeleHostUiAction){0};
-    if (found) { *out = h->ui.actions[h->ui.head]; h->ui.head = (h->ui.head + 1) % 64; h->ui.count--; }
+    BOOL redraw = h->ui.edges != edges || h->ui.intensity != intensity;
+    h->ui.edges = edges; h->ui.intensity = edges ? intensity : 0;
+    h->ui.pos_norm = fminf(1, fmaxf(0, pos_norm)); h->ui.proximity = fminf(1, fmaxf(0, proximity));
     os_unfair_lock_unlock(&h->lock);
-    return found;
+    if (!h->headless && redraw)
+        tele_mac_main(^{
+            os_unfair_lock_lock(&h->lock); unsigned cur = h->ui.edges; float str = h->ui.intensity;
+            float pos = h->ui.pos_norm, near = h->ui.proximity; os_unfair_lock_unlock(&h->lock);
+            glow(h->ui.controller, cur, str, pos, near);
+        });
+    return TELE_HOST_OK;
 }
 
 int32_t tele_host_ui_pump(uint32_t handle, uint32_t timeout) {

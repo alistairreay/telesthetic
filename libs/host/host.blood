@@ -232,6 +232,10 @@ pub fn LiveHost.ui_update_state_json_bytes(h: LiveHost, json: [u8]) needs { Host
     status(HostFfi.ui_update_state_json(h.handle, json))?
 }
 
+pub fn LiveHost.ui_show_edge_indicator(h: LiveHost, edge_mask: u32, intensity: f32, pos_norm: f32, proximity: f32) needs { HostFfi } fails { HostError } {
+    status(HostFfi.ui_show_edge_indicator(h.handle, edge_mask, intensity, pos_norm, proximity))?
+}
+
 pub fn LiveHost.ui_show_edge_glow(h: LiveHost, edge_mask: u32, intensity: f32) needs { HostFfi } fails { HostError } {
     status(HostFfi.ui_show_edge_glow(h.handle, edge_mask, intensity))?
 }

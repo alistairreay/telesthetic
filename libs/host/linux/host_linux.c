@@ -130,6 +130,7 @@ uint32_t tele_host_init(uint8_t headless) {
         if (!++serial) ++serial;
         if (hosts[serial % COUNT(hosts)]) continue;
         h->handle = serial;
+        h->glow_pos_norm = 0.5f;
         hosts[serial % COUNT(hosts)] = h;
         break;
     }

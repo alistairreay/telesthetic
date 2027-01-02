@@ -71,6 +71,8 @@ pub struct SimHost {
     pub drags: Vec<SimDrag> = []
     pub state_json: str = "{}"
     pub glow_mask: u32 = 0
+    pub pos_norm: f32 = 0.5
+    pub proximity: f32 = 0.0
     pub glow_intensity: f32 = 0.0
     pub actions: Vec<TeleHostUiAction> = []
     pub text_actions: Vec<SimUiTextAction> = []
@@ -441,11 +443,23 @@ pub fn SimHost.ui_update_state_json_bytes(mut h: SimHost, json: [u8]) fails { Ho
 }
 
 pub fn SimHost.ui_show_edge_glow(mut h: SimHost, edge_mask: u32, intensity: f32) fails { HostError } {
+    h.ui_show_edge_indicator(edge_mask, intensity, 0.5, 0.0)?
+}
+
+priv fn unit_float(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn SimHost.ui_show_edge_indicator(mut h: SimHost, edge_mask: u32, intensity: f32, pos_norm: f32, proximity: f32) fails { HostError } {
     h.require_open()?
-    if !std.f32.is_finite(intensity) { fail HostError.InvalidArg }
-    let clamped: f32 = if intensity < 0.0 { 0.0 } else if intensity > 1.0 { 1.0 } else { intensity }
+    if !std.f32.is_finite(intensity) || !std.f32.is_finite(pos_norm) || !std.f32.is_finite(proximity) {
+        fail HostError.InvalidArg
+    }
+    h.pos_norm = unit_float(pos_norm)
+    h.proximity = unit_float(proximity)
+    let clamped = unit_float(intensity)
     h.glow_mask = if clamped > 0.0 { edge_mask & 15 } else { 0 }
-    h.glow_intensity = clamped
+    h.glow_intensity = if h.glow_mask == 0 { 0.0 } else { clamped }
 }
 
 pub fn SimHost.ui_poll_action(mut h: SimHost) -> Option<TeleHostUiAction> fails { HostError } {

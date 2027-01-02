@@ -165,6 +165,8 @@ typedef struct TeleLinuxHost {
     size_t state_json_len, state_json_cap;
     uint32_t glow_edge_mask;
     float glow_intensity;
+    float glow_pos_norm;
+    float glow_proximity;
     int pump_timer_fd;
     TeleHostUiAction action_ring[64];
     size_t action_head, action_tail, action_count;

@@ -1,5 +1,6 @@
 #include "../host_linux_internal.h"
 #include <linux/input.h>
+#include <math.h>
 #include <sys/stat.h>
 
 #ifndef REL_WHEEL_HI_RES
@@ -551,7 +552,24 @@ static void ui(uint32_t host) {
     CHECK(h->state_json_len == sizeof(json)-1 && !memcmp(h->state_json, json, sizeof(json)));
     CHECK(h->glow_edge_mask == 5 && h->glow_intensity == 1);
     tele_linux_host_unlock(h);
-    OK(tele_host_ui_show_edge_glow(host, 0, -1));
+    OK(tele_host_ui_show_edge_indicator(host, 18, 0.28f, 0.25f, 0.75f));
+    BAD(tele_host_ui_show_edge_glow(host, 1, NAN));
+    BAD(tele_host_ui_show_edge_indicator(host, 1, INFINITY, 0, 0));
+    BAD(tele_host_ui_show_edge_indicator(host, 1, 1, NAN, 0));
+    BAD(tele_host_ui_show_edge_indicator(host, 1, 1, 0, -INFINITY));
+    h = tele_linux_host_lock(host);
+    CHECK(h->glow_edge_mask == 2 && h->glow_intensity == 0.28f);
+    CHECK(h->glow_pos_norm == 0.25f && h->glow_proximity == 0.75f);
+    tele_linux_host_unlock(h);
+    OK(tele_host_ui_show_edge_indicator(host, 4, 1, -1, 2));
+    h = tele_linux_host_lock(host);
+    CHECK(h->glow_pos_norm == 0 && h->glow_proximity == 1);
+    tele_linux_host_unlock(h);
+    OK(tele_host_ui_show_edge_glow(host, 4, -1));
+    h = tele_linux_host_lock(host);
+    CHECK(!h->glow_edge_mask && !h->glow_intensity);
+    CHECK(h->glow_pos_norm == 0.5f && h->glow_proximity == 0);
+    tele_linux_host_unlock(h);
     TeleHostUiAction a;
     const uint8_t pending[] = "{\"setup_completed\":false}";
     const uint8_t done[] = "{\"setup_completed\" : true }";
@@ -686,6 +704,6 @@ int main(void) {
     uint8_t byte = 'a';
     BAD(tele_host_ui_poll_text(host, &meta, &byte, 1));
     BAD(tele_linux_ui_push_text_action(host, &meta, &byte, 1));
-    puts("PASS shutdown and stale handle rejection. All 35 host exports exercised.");
+    puts("PASS shutdown and stale handle rejection. Linux host tests passed.");
     return 0;
 }
