@@ -70,6 +70,7 @@ pub struct SimHost {
     pub active_files: Vec<str> = []
     pub drags: Vec<SimDrag> = []
     pub state_json: str = "{}"
+    pub edge_style: u32 = 1
     pub glow_mask: u32 = 0
     pub pos_norm: f32 = 0.5
     pub proximity: f32 = 0.0
@@ -440,6 +441,12 @@ pub fn SimHost.ui_update_state_json_bytes(mut h: SimHost, json: [u8]) fails { Ho
     let _ = std.json.Value.parse(text) ?? fail HostError.InvalidArg
     if !text.trim().starts_with("{") { fail HostError.InvalidArg }
     h.state_json = text
+}
+
+pub fn SimHost.ui_set_edge_style(mut h: SimHost, style: u32) fails { HostError } {
+    h.require_open()?
+    if style > 5 { fail HostError.InvalidArg }
+    h.edge_style = style
 }
 
 pub fn SimHost.ui_show_edge_glow(mut h: SimHost, edge_mask: u32, intensity: f32) fails { HostError } {

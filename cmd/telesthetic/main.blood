@@ -22,6 +22,7 @@ priv fn help_text() -> str {
         "  auto-position PEER on|off",
         "  locate [PEER]",
         "  menubar on|off",
+        "  edge-indicator [bayer|filament|stipple|vernier|prism|off]",
         "  away on|off|list",
         "  display open PEER [--virtual WxH] [--fullscreen]",
         "  display close PEER",
@@ -74,7 +75,7 @@ priv fn valid_shape(words: Vec<str>) -> bool {
     match words[0] {
         "daemon" | "setup" | "doctor" | "status" | "ticket" => n == 1,
         "pair-wait" | "pair-cancel" => n == 1,
-        "role" | "accept" | "locate" => n == 1 || n == 2,
+        "role" | "edge-indicator" | "accept" | "locate" => n == 1 || n == 2,
         "focus" | "bt-pair" => n >= 2,
         "pair" | "revoke" | "away" | "menubar" => n == 2,
         "auto-position" => n == 3,
@@ -217,6 +218,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs
     }
     let reply = tele_core.command_cli(dir, std.text.join(words, " "))
     if verb == "focus" && reply.starts_with("focused ") { return output(reply) }
+    if verb == "edge-indicator" && tele_core.edge_style_id(reply).is_some() { return output(reply) }
     if verb == "role" && tele_core.is_valid_role(reply) { return output(reply) }
     if reply == "ok" || reply.starts_with("{") || (verb == "pair" && reply.len() == 64) { return output(reply) }
     error("$verb failed: $reply")

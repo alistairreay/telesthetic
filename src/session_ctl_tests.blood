@@ -454,3 +454,37 @@ test "focus resolves all four edges and normalizes against the active remote dis
     execute_sim_host_ops(mut a, mut h)
     assert h.glow_mask == 0 && h.pos_norm == 0.5 && h.proximity == 0.0
 }
+
+test "edge styles round-trip through settings, host actions, CLI, state and restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tele-edge-")?
+        defer dir.close()?
+        let home = dir.path()
+        let opts: Option<str> = .Some(home.clone())
+        assert decode_config_compat("{}", opts)?.edge_indicator_style == "bayer"
+        assert (try decode_config_compat("{\"edge_indicator_style\":\"unknown\"}", opts)) is .Err(.Config)
+        let c = device(1)
+        let host = tele_host.SimHost.new()
+        for name in ["off", "bayer", "filament", "stipple", "vernier", "prism"] {
+            let style = edge_style_id(name) ?? 99
+            c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_EDGE_STYLE, flags: style }, 1)
+            assert c.fs_ops.pop()? is .SaveConfig
+            execute_sim_host_ops(mut c, mut host)
+            assert host.edge_style == style
+            assert handle_command(mut c, "edge-indicator", 2) == name
+            assert command_cli(home, "edge-indicator $name") == "ok"
+            assert command_cli(home, "edge-indicator") == name
+            let cfg = load_config(opts)?
+            assert cfg.edge_indicator_style == name
+            let restarted = Coordinator.new(move cfg, c.local_id)
+            let fresh = tele_host.SimHost.new()
+            execute_sim_host_ops(mut restarted, mut fresh)
+            assert fresh.edge_style == style
+            let state = std.json.decode<std.json.Value>(std.sys.Fs.read_text("$home/state.json")?)?
+            assert label(state, "edge_indicator_style") == name
+        }
+        c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_EDGE_STYLE, flags: 6 }, 1)
+        assert handle_command(mut c, "edge-indicator unknown", 2) != "ok"
+        assert c.config.edge_indicator_style == "prism" && c.fs_ops.is_empty()
+    }
+}

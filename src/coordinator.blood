@@ -20,6 +20,7 @@ pub enum HostOp {
     ReleaseAllInput, Inject(tele_host.TeleHostInputEvent),
     CaptureInput { active: bool, mask: i32 },
     Warp { x: i32, y: i32, visible: bool },
+    SetEdgeStyle(u32),
     ShowEdgeGlow { edge_mask: u32, intensity: f32, pos_norm: f32, proximity: f32 },
     TransmitUltrasonic(Vec<f32>),
     WriteClipboard { id: tele_proto.PeerId, seq: u64, write: tele_share.OsClipboardWrite },
@@ -115,6 +116,8 @@ pub fn Coordinator.new(move config: AppConfig, local_id: tele_proto.PeerId) -> C
     let c = Coordinator { config, local_id, layout, pairing: tele_net.PairingSession.new(local_id, 120000000),
         clipboard: tele_share.ClipboardEngine.with_budget(tele_share.ByteBudget.with_limits(limit, limit * 2)) }
     c.seed_local_cursor()
+    let style = edge_style_id(c.config.edge_indicator_style) ?? 1
+    if style != 1 { c.host_ops.push(.SetEdgeStyle(style)) }
     c
 }
 
@@ -592,6 +595,7 @@ pub fn Coordinator.on_ui_action(mut c: Coordinator, action: tele_host.TeleHostUi
         17 => if role_from_flag(action.flags) is .Some(role) { let _ = c.set_role(role, now_us) },
         18 => c.focus_peer_by_target(target, now_us),
         19 => c.bt_pair_by_target(target, now_us),
+        20 => c.set_edge_style(action.flags),
         _ => {
             if action.kind == 15 && target == 0 { return c.close_viewers(now_us) }
             let selected: Option<tele_proto.PeerId> = .None
@@ -623,6 +627,7 @@ pub fn Coordinator.build_ui_state_json(c: Coordinator) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("role", c.config.role)
+    w.field("edge_indicator_style", c.config.edge_indicator_style)
     w.field("active_focus_peer", c.active_focus_peer_hex())
     w.field("device_name", c.config.device_name)
     w.field("show_menubar_icon", c.config.show_menubar_icon)
