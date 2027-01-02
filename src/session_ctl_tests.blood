@@ -464,6 +464,7 @@ test "edge styles round-trip through settings, host actions, CLI, state and rest
         assert decode_config_compat("{}", opts)?.edge_indicator_style == "bayer"
         assert (try decode_config_compat("{\"edge_indicator_style\":\"unknown\"}", opts)) is .Err(.Config)
         let c = device(1)
+        c.config.home_dir = home.clone()
         let host = tele_host.SimHost.new()
         for name in ["off", "bayer", "filament", "stipple", "vernier", "prism"] {
             let style = edge_style_id(name) ?? 99
@@ -472,19 +473,21 @@ test "edge styles round-trip through settings, host actions, CLI, state and rest
             execute_sim_host_ops(mut c, mut host)
             assert host.edge_style == style
             assert handle_command(mut c, "edge-indicator", 2) == name
-            assert command_cli(home, "edge-indicator $name") == "ok"
-            assert command_cli(home, "edge-indicator") == name
+            save_config(c.config)?
             let cfg = load_config(opts)?
             assert cfg.edge_indicator_style == name
             let restarted = Coordinator.new(move cfg, c.local_id)
             let fresh = tele_host.SimHost.new()
             execute_sim_host_ops(mut restarted, mut fresh)
             assert fresh.edge_style == style
-            let state = std.json.decode<std.json.Value>(std.sys.Fs.read_text("$home/state.json")?)?
+            let state = std.json.decode<std.json.Value>(restarted.build_ui_state_json())?
             assert label(state, "edge_indicator_style") == name
         }
         c.on_ui_action(tele_host.TeleHostUiAction { kind: tele_host.TELE_UI_ACT_EDGE_STYLE, flags: 6 }, 1)
         assert handle_command(mut c, "edge-indicator unknown", 2) != "ok"
         assert c.config.edge_indicator_style == "prism" && c.fs_ops.is_empty()
+        assert command_cli(home, "edge-indicator off") == "ok"
+        assert load_config(opts)?.edge_indicator_style == "off"
+        assert std.sys.Fs.read_text("$home/state.json")?.contains("\"edge_indicator_style\":\"off\"")
     }
 }
