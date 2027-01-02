@@ -164,6 +164,34 @@ test "controller trailing settle re-sends once after 18 ms and recovers dropped 
     assert ptr_sends == 0
 }
 
+test "refresh-rate pointer pacing and 60Hz smoother cadence avoid redundant wakeups" {
+    let p = RemoteMotionPacer {}
+    // First motion emits immediately; subsequent sub-14.5ms motions coalesce losslessly.
+    p.add(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 4, dy: 2 })
+    let e0 = p.take_if(10000, 14500, false)
+    assert e0 is .Some(ev) && ev.dx == 4 && ev.dy == 2
+    p.add(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 5, dy: -3 })
+    p.add(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 7, dy: 6 })
+    assert p.take_if(18000, 14500, false).is_none()
+    // Forced flush before a click delivers the exact accumulated delta immediately.
+    let ef = p.take_if(18500, 14500, true)
+    assert ef is .Some(ev) && ev.dx == 12 && ev.dy == 3 && !p.pending
+    // Next due flush at +14.5ms works normally.
+    p.add(tele_host.TeleHostInputEvent { kind: tele_host.TELE_IN_POINTER_MOTION, dx: 9, dy: 1 })
+    assert p.take_if(33000, 14500, false) is .Some(ev) && ev.dx == 9 && ev.dy == 1
+
+    let s = CursorSmoother.new()
+    s.set_display(1, 0, 0, 1024, 768)
+    s.set_refresh_mhz(60000)
+    assert s.cadence_us == 16000
+    assert !s.needs_tick(10000)
+    let _ = s.on_pointer_abs(100, 100, 1, 10000, 10000)
+    // Caught up on clean LAN -> zero-spin needs_tick is false!
+    assert !s.needs_tick(12000)
+    s.set_refresh_mhz(120000)
+    assert s.cadence_us == SMOOTH_CADENCE_US
+}
+
 test "trusted offline peer reconnect uses 3s-6s-12s-30s backoff and resets on BLE or connect" {
     let a = device(1)
     let b = device(2)

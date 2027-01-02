@@ -67,7 +67,7 @@ build_slice() {
 
 make_bundle() {
   local app=.build/Telesthetic.app staged_app=.build/stage/Telesthetic.app identity=-
-  local version=${VERSION:-0.1.7} build_version=${BUILD_VERSION:-7}
+  local version=${VERSION:-0.1.8} build_version=${BUILD_VERSION:-8}
   if [[ ! $version =~ ^[0-9]+(\.[0-9]+){0,2}$ || ! $build_version =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     echo 'VERSION and BUILD_VERSION must contain one to three numeric components' >&2
     return 1

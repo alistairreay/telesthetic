@@ -291,6 +291,7 @@ static void open_x(TeleLinuxHost *h) {
 
 void tele_linux_input_init(TeleLinuxHost *h) {
     h->cursor_visible = 1;
+    h->abs_seeded = 0;
     h->last_abs_x = 0;
     h->last_abs_y = 0;
     h->uinput_fd = h->inotify_fd = -1;
@@ -420,9 +421,16 @@ static int send_device(TeleLinuxHost *h, const TeleHostInputEvent *e) {
     case TELE_IN_POINTER_ABS: {
         int ax = scale_abs(e->x, h->display_x, h->display_w);
         int ay = scale_abs(e->y, h->display_y, h->display_h);
+        if (h->abs_seeded && ax == h->last_abs_x && ay == h->last_abs_y) return 2;
         h->last_abs_x = ax;
         h->last_abs_y = ay;
-        return emit(fd, EV_ABS, ABS_X, ax) && emit(fd, EV_ABS, ABS_Y, ay);
+        h->abs_seeded = 1;
+        struct input_event evs[3] = {
+            {.type = EV_ABS, .code = ABS_X, .value = ax},
+            {.type = EV_ABS, .code = ABS_Y, .value = ay},
+            {.type = EV_SYN, .code = SYN_REPORT, .value = 0},
+        };
+        return write(fd, evs, sizeof(evs)) == (ssize_t)sizeof(evs) ? 2 : 0;
     }
     case TELE_IN_SCROLL:
         // macOS fixed 1/256 px -> Linux v120 (120 / (256*20) = 3/128); negate horizontal axis.
@@ -492,6 +500,7 @@ int32_t tele_host_input_inject(uint32_t host, const TeleHostInputEvent *e) {
 
 static int release_all(TeleLinuxHost *h) {
     int rc = 0;
+    h->abs_seeded = 0;
     h->scroll_v_acc = h->scroll_h_acc = 0;
     h->scroll_v_detent = h->scroll_h_detent = 0;
     for (unsigned i = 0; i < 1024; ++i)
