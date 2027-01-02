@@ -96,12 +96,40 @@ struct LanPeers {
 
 pub(crate) struct LanFast {
     port: u16,
-    dual_stack: bool,
     tx: UdpSocket,
-    tx_dual_stack: bool,
+    tx6: Option<UdpSocket>,
     peers: Mutex<LanPeers>,
     stop: AtomicBool,
     rx_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[cfg(unix)]
+fn tune_udp(socket: &UdpSocket, ipv6: bool) {
+    use crate::qos::{apply_voice_qos_fd, setsockopt_int};
+    use std::os::fd::AsRawFd;
+
+    let fd = socket.as_raw_fd();
+    // OS caps vary, especially on embedded Linux. Keep the kernel default
+    // if a larger buffer is refused.
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        let _ = setsockopt_int(fd, libc::SOL_SOCKET, opt, 256 * 1024);
+    }
+    let _ = apply_voice_qos_fd(fd, false);
+    if ipv6 {
+        let _ = apply_voice_qos_fd(fd, true);
+    }
+
+    #[cfg(test)]
+    {
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            assert!(crate::qos::getsockopt_int(fd, libc::SOL_SOCKET, opt).unwrap() >= 65536);
+        }
+        let report = crate::qos::inspect_voice_qos_fd(fd, ipv6);
+        assert!(report.service_ok && report.dscp_ok, "{report:?}");
+        // Darwin rejects IP_TOS on AF_INET6 sockets.
+        #[cfg(target_os = "linux")]
+        assert!(crate::qos::inspect_voice_qos_fd(fd, false).dscp_ok);
+    }
 }
 
 impl LanFast {
@@ -109,7 +137,7 @@ impl LanFast {
         // Keep RX and TX on separate FDs: try_clone() shares O_NONBLOCK on the same
         // open file description, which would turn rx.recv_from() into a 100% busy loop.
         let (rx, dual_stack) = bind_udp(true)?;
-        let _ = rx.set_nonblocking(false);
+        rx.set_nonblocking(false).ok()?;
         #[cfg(all(test, unix))]
         {
             use std::os::fd::AsRawFd;
@@ -117,8 +145,20 @@ impl LanFast {
             assert!(flags >= 0 && (flags & libc::O_NONBLOCK) == 0, "rx socket must be blocking");
         }
         let local = rx.local_addr().ok()?;
-        let (tx, tx_dual_stack) = bind_udp(dual_stack)?;
-        let _ = tx.set_nonblocking(true);
+        // Darwin sends mapped IPv4 packets with TOS 0 even when IPV6_TCLASS
+        // reads back as EF. Send through the corresponding native family.
+        let tx = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        let tx6 = if dual_stack {
+            UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()
+        } else {
+            None
+        };
+        if let Some(socket) = &tx6 {
+            socket.set_nonblocking(true).ok()?;
+            #[cfg(unix)]
+            tune_udp(socket, true);
+        }
+        tx.set_nonblocking(true).ok()?;
         #[cfg(all(test, unix))]
         {
             use std::os::fd::AsRawFd;
@@ -128,17 +168,13 @@ impl LanFast {
         }
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
-            let _ = crate::qos::apply_voice_qos_fd(tx.as_raw_fd(), false);
-            if tx_dual_stack {
-                let _ = crate::qos::apply_voice_qos_fd(tx.as_raw_fd(), true);
-            }
+            tune_udp(&rx, dual_stack);
+            tune_udp(&tx, false);
         }
         let fast = Arc::new(Self {
             port: local.port(),
-            dual_stack,
             tx,
-            tx_dual_stack,
+            tx6,
             peers: Mutex::default(),
             stop: AtomicBool::new(false),
             rx_thread: Mutex::new(None),
@@ -159,8 +195,10 @@ impl LanFast {
     #[cfg(all(test, unix))]
     pub(crate) fn tx_is_nonblocking(&self) -> bool {
         use std::os::fd::AsRawFd;
-        let flags = unsafe { libc::fcntl(self.tx.as_raw_fd(), libc::F_GETFL) };
-        flags >= 0 && (flags & libc::O_NONBLOCK) != 0
+        std::iter::once(&self.tx).chain(self.tx6.iter()).all(|socket| {
+            let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
+            flags >= 0 && (flags & libc::O_NONBLOCK) != 0
+        })
     }
 
     pub(crate) fn configure_peer(
@@ -174,7 +212,7 @@ impl LanFast {
         match lan_addr {
             Some(addr) if remote_port != 0 => {
                 let canon_ip = addr.ip().to_canonical();
-                if canon_ip.is_ipv6() && (!self.dual_stack || !self.tx_dual_stack) {
+                if canon_ip.is_ipv6() && self.tx6.is_none() {
                     p.by_id.remove(&peer_id);
                     if p.by_tag.get(&tag).is_some_and(|(id, _)| id == &peer_id) {
                         p.by_tag.remove(&tag);
@@ -230,14 +268,12 @@ impl LanFast {
             let p = self.peers.lock().unwrap();
             *p.by_id.get(peer_id).ok_or(TELE_IROH_ERR_NOTFOUND)?
         };
-        let wire_dst = match target {
-            SocketAddr::V4(v4) if self.tx_dual_stack => {
-                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-            }
-            other => other,
+        let socket = match target {
+            SocketAddr::V4(_) => &self.tx,
+            SocketAddr::V6(_) => self.tx6.as_ref().ok_or(TELE_IROH_ERR_IO)?,
         };
-        self.tx
-            .send_to(data, wire_dst)
+        socket
+            .send_to(data, target)
             .map_err(|_| TELE_IROH_ERR_IO)?;
         Ok(())
     }
@@ -277,18 +313,7 @@ impl LanFast {
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        let wake: SocketAddr = if self.dual_stack && self.tx_dual_stack {
-            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, self.port, 0, 0))
-        } else if self.tx_dual_stack {
-            SocketAddr::V6(SocketAddrV6::new(
-                Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
-                self.port,
-                0,
-                0,
-            ))
-        } else {
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port))
-        };
+        let wake = (Ipv4Addr::LOCALHOST, self.port);
         let _ = self.tx.send_to(&[0u8], wake);
         if let Some(handle) = self.rx_thread.lock().unwrap().take() {
             let _ = handle.join();

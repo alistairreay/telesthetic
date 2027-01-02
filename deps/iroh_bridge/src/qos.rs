@@ -28,7 +28,7 @@ pub(crate) struct QosReport {
 }
 
 #[cfg(unix)]
-fn setsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int, val: libc::c_int) -> bool {
+pub(crate) fn setsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int, val: libc::c_int) -> bool {
     unsafe {
         libc::setsockopt(
             fd,
@@ -41,7 +41,7 @@ fn setsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int, val: libc::c_
 }
 
 #[cfg(unix)]
-fn getsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int) -> Option<libc::c_int> {
+pub(crate) fn getsockopt_int(fd: RawFd, level: libc::c_int, opt: libc::c_int) -> Option<libc::c_int> {
     let mut val: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     let rc = unsafe {
