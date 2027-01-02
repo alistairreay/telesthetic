@@ -102,6 +102,7 @@ pub struct Coordinator {
     priv outgoing: Vec<Outgoing> = []
     priv incoming: Map<u64, tele_proto.PeerId> = Map.new<u64, tele_proto.PeerId>()
     priv pointer_seq: Map<u64, u32> = Map.new<u64, u32>()
+    priv heartbeats: Vec<HeartbeatWindow> = []
     pub smoother: CursorSmoother = CursorSmoother.new()
     pub settle: PointerSettle = PointerSettle.new()
     pub reconnect: ReconnectTracker = ReconnectTracker.new()
@@ -153,6 +154,9 @@ pub fn Coordinator.control(mut c: Coordinator, id: tele_proto.PeerId, move msg: 
 @overflow(wrap)
 pub fn Coordinator.send(mut c: Coordinator, id: tele_proto.PeerId, move payload: tele_proto.DatagramPayload, now: u64) {
     if !c.trust.is_trusted(id) && !(payload is .Heartbeat { .. }) { return }
+    if payload is .Heartbeat { tx_us, echo_us, .. } {
+        if echo_us == 0 && tx_us != 0 && c.trust.is_trusted(id) { c.track_probe(id, tx_us) }
+    }
     c.seq += 1
     let packet = tele_proto.Datagram.new(c.seq, now, move payload)
     c.maybe_race_bt(id, packet)
@@ -325,6 +329,7 @@ pub fn Coordinator.disconnect(mut c: Coordinator, id: tele_proto.PeerId, now: u6
         c.reclaim(false)
     }
     c.paths.forget(id)
+    c.heartbeats.retain(|window| window.id != id)
     c.on_bt_disconnect_peer(id)
     c.on_lan_disconnect_peer(id)
     c.reset_pointer_seq(id)
@@ -465,6 +470,7 @@ pub fn Coordinator.on_datagram(mut c: Coordinator, id: tele_proto.PeerId, packet
             if !c.paths.accept(id, packet.seq) { return }
             if c.owner == (KvmOwner.RemoteControlling { peer_id: id }) { c.remote_seen_us = now }
             c.keep_alive(id, now)
+            if echo_us != 0 { c.record_echo(id, echo_us, now) }
             if echo_us == 0 && tx_us != 0 {
                 c.send(id, .Heartbeat { tx_us: now, echo_us: tx_us, ble_rssi_dbm: -127, path_mask: 0 }, now)
             }
@@ -683,6 +689,7 @@ pub fn Coordinator.build_ui_state_json(c: Coordinator) -> str {
         w.field("path_mask", if health is .Some(h) { h.path_mask } else { 0 })
         w.field("ble_rssi_dbm", if health is .Some(h) { h.ble_rssi_dbm } else { -127 })
         w.field("quality_score", if health is .Some(h) { h.quality_score } else { 0 })
+        c.heartbeat_stats(id).write_json(mut w)
         c.write_peer_bt_json(mut w, id)
         c.write_peer_lan_json(mut w, id)
         w.end_object()

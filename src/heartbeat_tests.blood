@@ -1,0 +1,35 @@
+namespace tele_core
+
+test "heartbeat window rolls percentiles and jitter chronologically" {
+    let w = HeartbeatWindow { id: tele_proto.PeerId.zero() }
+    assert w.stats().count == 0
+    w.add_sample(97000)
+    assert w.stats().p95_us == 97000 && w.stats().jitter_us == 0
+    for i in 1..65 { w.add_sample(i.to_u32() * 1000) }
+    let s = w.stats()
+    assert s.count == 64 && s.p50_us == 32000 && s.p95_us == 61000
+    assert s.max_us == 64000 && s.jitter_us == 1000
+    w.add_sample(1000)
+    assert w.stats().jitter_us == 1984
+}
+
+test "heartbeat status samples only matching trusted echoes once per probe" {
+    let a = device(1)
+    let b = device(2)
+    pair_devices(mut a, mut b)
+    a.send(b.local_id, .Heartbeat { tx_us: 12000, echo_us: 0, ble_rssi_dbm: -127, path_mask: 1 }, 12000)
+    deliver(mut a, mut b, 16000)
+    deliver(mut b, mut a, 24500)
+    a.record_echo(b.local_id, 12000, 26000)
+    a.record_echo(b.local_id, 12500, 27000)
+    assert a.heartbeat_stats(b.local_id).count == 1
+    assert a.heartbeat_stats(a.local_id).count == 0
+    let json = handle_command(mut a, "status", 28000)
+    let _ = std.json.decode<std.json.Value>(json)?
+    assert json.contains("\"rtt_p50_ms\":12.5")
+    assert json.contains("\"rtt_p95_ms\":12.5")
+    assert json.contains("\"rtt_max_ms\":12.5")
+    assert json.contains("\"jitter_ms\":0")
+    a.disconnect(b.local_id, 29000)
+    assert a.heartbeat_stats(b.local_id).count == 0
+}
