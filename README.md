@@ -48,6 +48,12 @@ The installer pins Blood 0.0.28. Intel Macs and native ARMv7 hosts need a compat
 
 For a touch-only tablet, run `telesthetic setup --receive-only --non-interactive` to save the role, or start with `telesthetic daemon --receive-only`. Receive-only keeps incoming control, sharing and spatial positioning enabled while disabling outbound edge crossings. Control-only declines incoming KVM. The default is bidirectional.
 
+### Remote cursor feedback
+
+Choose **Edge Indicator** in macOS Settings or run `telesthetic edge-indicator prism` to change the style while the daemon is running. Run `telesthetic edge-indicator` to see the current choice. The saved `edge_indicator_style` can be `bayer` (default), `filament`, `stipple`, `vernier`, `prism` or `off`. On Linux the overlay requires a Wayland compositor with `zwlr_layer_shell_v1`. X11 and other compositors retain the preference without showing a strip.
+
+Use `telesthetic status --json` to inspect each peer’s last 64 matched heartbeat replies. The fields `rtt_p50_ms`, `rtt_p95_ms` and `rtt_max_ms` describe round-trip time. The field `jitter_ms` is the mean absolute difference between consecutive RTTs. Check `rtt_samples` before interpreting zeros. Heartbeats travel over Iroh, while `lan_rtt_us` measures the separate UDP path.
+
 ### Pair two devices
 
 1. Start `telesthetic daemon` on both devices with LAN or BLE discovery enabled.

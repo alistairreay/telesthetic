@@ -153,3 +153,41 @@ test "tampered or downgraded LAN UDP frames are dropped without injecting input"
     assert b.lan.peers[0].rx_wins == 0
     for op in b.host_ops { assert !(op is .Inject(_)) }
 }
+
+test "LAN motion stop sends one fresh 36 byte confirmation at 12ms then stays quiet" {
+    let (a, b) = paired_lan_coordinators()
+    a.send_lan_info(b.local_id)
+    b.send_lan_info(a.local_id)
+    for step in 0u64..4 {
+        let t = 1000000 + step * 500
+        let _ = pump_lan_ops(mut a, mut b, t)
+        let _ = pump_lan_ops(mut b, mut a, t + 200)
+    }
+    assert a.lan_fast_active(b.local_id)
+    a.owner = .RemoteControlling { peer_id: b.local_id }
+    b.owner = .ReceivingRemote { peer_id: a.local_id }
+    a.net_ops.clear()
+    a.cx = 127
+    a.cy = 341
+    a.send(b.local_id, .PointerAbs { x: a.cx, y: a.cy, display_id: 1 }, 2000000)
+    a.settle.on_send(2000000, 1)
+    let .LanDatagram { frame, .. } = a.net_ops.pop()? else {
+        assert false
+        return
+    }
+    let lost = tele_proto.decode_lan_kvm(frame, b.lan.peers[0].keys)?
+    a.tick_jitter_mitigation(2011999)
+    assert a.net_ops.is_empty()
+    a.tick_jitter_mitigation(2012000)
+    assert a.net_ops.len() == 1
+    if a.net_ops[0] is .LanDatagram { frame: wire, .. } {
+        assert wire.len() == 36
+        let confirm = tele_proto.decode_lan_kvm(wire, b.lan.peers[0].keys)?
+        assert confirm.seq == lost.seq + 1
+        assert confirm.payload.tx_us_lo() == .Some(2012000)
+    } else { assert false }
+    let _ = pump_lan_ops(mut a, mut b, 2017000)
+    assert b.smoother.target_x == 127.0 && b.smoother.target_y == 341.0
+    for i in 1u64..101 { a.tick_jitter_mitigation(2012000 + i * 10000) }
+    assert a.net_ops.is_empty()
+}

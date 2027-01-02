@@ -557,6 +557,7 @@ priv fn Coordinator.enter(mut c: Coordinator, edge: u8, pos: u16, display_id: u3
     let wx = d.x.saturating_add(x.to_i32())
     let wy = d.y.saturating_add(y.to_i32())
     c.smoother.set_display(d.id, d.x, d.y, d.width.to_i32(), d.height.to_i32())
+    c.smoother.set_refresh_mhz(d.refresh_mhz)
     c.smoother.reset(wx, wy, now)
     c.host_ops.push(.Warp { x: wx, y: wy, visible: true })
 }
