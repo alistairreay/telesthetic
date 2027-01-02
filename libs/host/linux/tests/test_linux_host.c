@@ -550,8 +550,16 @@ static void ui(uint32_t host) {
     TeleLinuxHost *h = tele_linux_host_lock(host);
     CHECK(h && h->pump_timer_fd >= 0 && !h->connection);
     CHECK(h->state_json_len == sizeof(json)-1 && !memcmp(h->state_json, json, sizeof(json)));
+    CHECK(h->edge_style == 1);
     CHECK(h->glow_edge_mask == 5 && h->glow_intensity == 1);
     tele_linux_host_unlock(h);
+    for (unsigned i = 0; i <= 5; ++i) {
+        OK(tele_host_ui_set_edge_style(host, i));
+        h = tele_linux_host_lock(host);
+        CHECK(h->edge_style == i);
+        tele_linux_host_unlock(h);
+    }
+    BAD(tele_host_ui_set_edge_style(host, 6));
     OK(tele_host_ui_show_edge_indicator(host, 18, 0.28f, 0.25f, 0.75f));
     BAD(tele_host_ui_show_edge_glow(host, 1, NAN));
     BAD(tele_host_ui_show_edge_indicator(host, 1, INFINITY, 0, 0));

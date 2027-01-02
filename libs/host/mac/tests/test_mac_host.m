@@ -469,14 +469,13 @@ static void exportedSymbols(void) {
         (Symbol)tele_host_dnd_active_files,
         (Symbol)tele_host_dnd_begin_native_drag,
         (Symbol)tele_host_ui_update_state_json,
-        (Symbol)tele_host_ui_show_edge_glow, (Symbol)tele_host_ui_show_edge_indicator,
+        (Symbol)tele_host_ui_set_edge_style, (Symbol)tele_host_ui_show_edge_glow, (Symbol)tele_host_ui_show_edge_indicator,
         (Symbol)tele_host_ui_poll_action,
         (Symbol)tele_host_ui_poll_text,
         (Symbol)tele_host_ui_pump,
     };
-    _Static_assert(sizeof exports / sizeof *exports == 36, "macOS host ABI");
-    for (size_t i = 0; i < 36; ++i)
-        assert(exports[i]);
+    _Static_assert(sizeof exports / sizeof *exports == 37, "macOS host ABI");
+    for (size_t i = 0; i < 37; ++i) assert(exports[i]);
 }
 
 extern TeleHostUiAction telePeerAction(NSDictionary *, unsigned);
@@ -699,7 +698,7 @@ static void ui(uint32_t host, TeleMacHost *h) {
     assert(tele_host_ui_poll_action(host, NULL) == BAD);
     assert(!tele_host_ui_pump(host, 10));
 }
-
+#import "test_edge.h"
 int main(void) {
     __weak id inputState, viewerState, displayState, clipboard, parsed;
     assert(!NSApp);
@@ -725,6 +724,7 @@ int main(void) {
         viewerLifetime(host,h);
         share(host, h->share.pasteboard);
         ui(host, h);
+        testEdgeRaster(host,h);
         retryRead(host, h);
         TeleHostBtLocalInfo bi; TeleHostBtPeerConfig bc = {.l2cap_psm = TELE_BT_KVM_PSM_DEFAULT, .enable_l2cap = 1, .enable_ble_gatt = 1};
         TeleHostBtPeerStats bs; TeleHostBtFrame bf[2]; uint8_t pid[32] = {9}, addr[6] = {2,16,90,49,0,4}, fr[20] = {0xb2};

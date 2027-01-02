@@ -1,5 +1,6 @@
+#define TELE_LINUX_DISPLAY
 #include "host_linux_internal.h"
-#include <math.h>
+#include "edge_linux.h"
 #include <poll.h>
 #include <sys/timerfd.h>
 
@@ -329,6 +330,7 @@ static void sni_register(TeleLinuxHost *h) {
 }
 
 void tele_linux_ui_shutdown(TeleLinuxHost *h) {
+    stop_edges(h);
     pthread_mutex_lock(&onboarding_mu);
     Onboarding *slot = &onboarding[h->handle % COUNT(onboarding)];
     if (slot->handle == h->handle) *slot = (Onboarding){0};
@@ -362,6 +364,16 @@ int32_t tele_host_ui_update_state_json(uint32_t host, const uint8_t *json, size_
     return TELE_HOST_OK;
 }
 
+int32_t tele_host_ui_set_edge_style(uint32_t host, uint32_t style) {
+    if (style > 5) return TELE_HOST_ERR_ARG;
+    TeleLinuxHost *h = tele_linux_host_lock(host);
+    if (!h) return TELE_HOST_ERR_ARG;
+    h->edge_style = style;
+    submit_edges(h);
+    tele_linux_host_unlock(h);
+    return TELE_HOST_OK;
+}
+
 int32_t tele_host_ui_show_edge_glow(uint32_t host, uint32_t mask, float intensity) {
     return tele_host_ui_show_edge_indicator(host, mask, intensity, 0.5f, 0.0f);
 }
@@ -375,6 +387,7 @@ int32_t tele_host_ui_show_edge_indicator(uint32_t host, uint32_t mask, float int
     h->glow_intensity = h->glow_edge_mask ? fminf(1, intensity) : 0;
     h->glow_pos_norm = fminf(1, fmaxf(0, pos_norm));
     h->glow_proximity = fminf(1, fmaxf(0, proximity));
+    submit_edges(h);
     tele_linux_host_unlock(h);
     return TELE_HOST_OK;
 }
